@@ -14,8 +14,8 @@ import java.sql.DriverManager
  * is closed; the resumed run gets a brand new pool, so nothing survives in the JVM except what
  * Postgres holds.
  *
- * WRITTEN, NOT YET RUN: needs a Docker daemon, which was not available when this was written. Run
- * before merging.
+ * Verified against a real `postgres:16-alpine` container (2026-09-21). The last test is
+ * probabilistic - see its own comment and CLAUDE.md, Open decisions.
  */
 object PostgresCrashRecoverySpec extends ZIOSpecDefault:
 
@@ -129,6 +129,8 @@ object PostgresCrashRecoverySpec extends ZIOSpecDefault:
         }
       )
     },
+    // Probabilistic. With the advisory lock removed from PostgresStore.migrate this failed in 25 of
+    // 25 valid runs alone and 7 of 8 inside this spec (2026-09-21); CLAUDE.md, Open decisions.
     test("many stores starting at once against an empty database do not race on migration") {
       for
         c <- ZIO.service[PostgreSQLContainer]

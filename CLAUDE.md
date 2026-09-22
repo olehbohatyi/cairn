@@ -451,6 +451,39 @@ Recorded at the code that would change, not just here.
   applies on a cache miss — a replayed verdict is instant, so there is nothing
   to bound. Verified with `TestClock` (fork, adjust, join), not real sleeps,
   in `VerifyTimeoutSpec`.
+- **`store-postgres`'s migration-lock test is probabilistic; its rate was
+  measured, not assumed.** `PostgresStore.migrate` takes
+  `pg_advisory_xact_lock` because concurrent `CREATE TABLE IF NOT EXISTS` is
+  not race-free in Postgres: without the lock the loser fails with
+  `duplicate key value violates unique constraint "pg_type_typname_nsp_index"`
+  (a few times `type "cairn_checkpoint" already exists`), surfacing as
+  `StoreError.Backend`. Measured 2026-09-21 by deleting the lock line, on one
+  machine with `postgres:16-alpine`, small samples: the designed test
+  (`many stores starting at once…`, `PostgresCrashRecoverySpec`) failed in 25 of
+  25 valid runs when run alone (95% upper bound on its miss rate about 12%) and
+  in 7 of 8 inside the whole spec. Every failure was one of those two Postgres
+  messages; no other failure mode appeared. With the lock present it passed in
+  13 of 13 valid runs alone (95% upper bound ~23%) and the whole spec passed in
+  10 of 10 (95% upper bound ~30%): no observed flakiness on either, not a claim
+  of zero on either. Those are different measurements (one test, then one
+  spec), not one rate, and the spec's wider bound is wider only because n=10 is
+  smaller than n=13 — it is the same race observed with less data, not a
+  second, independent confirmation of the first result. A second
+  effect, not a second bug: the spec's other three tests each open a store on
+  the shared database and zio-test runs them in parallel, so they hit the same
+  race. With the lock removed the spec had at least two failing tests in all 8
+  runs, including the one where the designed test passed. That detection is
+  incidental and vanishes if the tests are serialized or given separate
+  databases, leaving only the designed test's rate. Runs with no result (4 of
+  63: an sbt client stall seen with and without the lock, one earlier silent
+  run, and one caused by killing a stalled client) are excluded from every
+  count. Tried and abandoned: gating the 8 fibers on one `Promise` so they
+  start at the same instant, instead of trusting `foreachPar`'s own
+  scheduling. With the lock removed it failed in 15 of 15 runs, no better than
+  the ungated test's 25 of 25 — no evidence of a tighter race window. Only
+  checked once with the lock present (passed), not enough runs for a bound.
+  Not worth a second test measuring the same thing with no demonstrated
+  benefit; removed.
 - **Neither `Loop.accept` nor `Verify.judge` scope `Cost.ref` around their
   invocation.** `effect` runs the node body inside `Cost.ref.locally(Spend.empty)(...)`
   and reads the accumulated `Spend` back out to attach to the checkpoint;
