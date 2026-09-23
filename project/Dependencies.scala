@@ -27,12 +27,13 @@ object Dependencies {
   val core: Seq[ModuleID] = Seq(zio, zioSchema, zioTest, zioTestSbt)
 
   val zioHttp = "dev.zio" %% "zio-http" % zioHttpVersion
+  val zioHttpTestkit = "dev.zio" %% "zio-http-testkit" % zioHttpVersion % Test
 
   // No sttp, no provider SDK: one endpoint of the Messages API, hand-rolled
   // over zio-http. zio-schema-json decodes the reply against the node's own
   // Schema[A] - see llm/Llm.scala.
   val llm: Seq[ModuleID] =
-    Seq(zioHttp, zioSchemaJson, zioTest, zioTestSbt)
+    Seq(zioHttp, zioSchemaJson, zioTest, zioTestSbt, zioHttpTestkit)
 
   val storeMemory: Seq[ModuleID] = Seq(zioTest, zioTestSbt)
 
