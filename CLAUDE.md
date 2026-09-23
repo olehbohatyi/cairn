@@ -288,9 +288,13 @@ Postgres and assert that committed nodes are not re-executed.
 
 `testkit` + recorded fixtures did not fit Week 3 alongside `Verify` and `Loop`.
 Parked as its own unit of work rather than wedged into a week it doesn't fit —
-real, owed scope (a recording `LlmClient` the README promises, and the natural
-place to eventually cover `Anthropic.decode`'s untested status-match arms, see
-Open decisions), not dropped. Not yet assigned a week.
+real, owed scope (the recording `LlmClient` the README promises), not dropped.
+Not yet assigned a week. `Anthropic`'s untested transport was once listed here
+as `testkit`'s job; it was closed inside `llm`'s own tests instead, because a
+recorder above `LlmClient` cannot reach `decode` (see Open decisions). Open for
+the recorder's design, not decided: whether a replayed call reports its
+recorded token cost through `Cost.report`. Leaning yes, since otherwise a
+budget ceiling cannot be exercised offline.
 
 Week 4 is the one that slips. If motivation stalls there, the accepted fallback
 is to cut our own Postgres store from v1 and ship with `dbos4s` as the only
@@ -401,20 +405,30 @@ Recorded at the code that would change, not just here.
   example budgeted in EUR. The example now says `Budget.usd`. `store-postgres`
   stores `Money` as `(cost_cents BIGINT, currency VARCHAR(3))`, not a fixed-currency
   column, so a second currency later is not a migration.
-- **`Anthropic`'s transport layer is untested — not just `UnexpectedStatus`.**
-  `StructuredNodeSpec` stubs `LlmClient` directly and never constructs an
-  `Anthropic` or reaches `decode`/`parse`, so the entire status match
-  (`401`/`403`, `400`, `429`, `5xx`, and the `200` branch's actual HTTP
-  round-trip and JSON extraction) is equally unreached by anything in this
-  module — `UnexpectedStatus` just happens to be the case that was added most
-  recently, not the one gap. This is a scope boundary, not a bug: needs a fake
-  `Client`, not a fake `LlmClient`, which is a `cairn-testkit` job. Related but
-  distinct: `Llm.node`'s truncation-detecting `mapError` has a `case other =>
-  other` fallthrough that is dead code today, not defensive code that is
-  merely unexercised — `structured`'s and `text`'s `decode` closures only ever
-  produce `Malformed` or succeed, so nothing currently reaches that arm. Fine
-  to keep for a future error shape; "correct but currently unreachable" is the
-  honest label, not "defensive."
+- **`Anthropic`'s transport layer: COVERED against a fake `Client`, not against
+  the provider.** `StructuredNodeSpec` stubs `LlmClient` above `decode`, so it
+  never reached the status match. `AnthropicTransportSpec` (22 tests) now builds
+  a real `Anthropic` over zio-http's in-memory `TestClient` (`zio-http-testkit`
+  3.3.3, `Test` scope of `llm` only, no socket) and covers every arm: `401`,
+  `403`, `400`, `429`, `500`, `529`, the `UnexpectedStatus` catch-all (`404`,
+  `418`), the `200` branch (tool_use payload, text payload, `max_tokens` stop
+  reason, missing usage, first-block-wins, non-JSON body, no content array,
+  wanted-block mismatch, tool_use without input), the transport-failure
+  `Retryable` (a refusing `Driver` behind `ZClient.fromDriver`, with and without
+  an exception message), the outgoing headers and forced tool call, and an
+  unparseable base URL. Checked by breaking `Anthropic.scala` eight ways (429
+  mapping, `>= 500`, `401 | 403`, the wanted block, the version header, usage
+  defaults, the transport mapping, its message fallback); each was caught by the
+  test written for it. Still uncovered, on purpose: the fixtures are
+  hand-written bodies, not captured from the real API, so a change in the
+  provider's actual response shape would not be caught; nothing here reaches
+  the real endpoint (invariant #4); `Anthropic.layer` (the config-secret
+  wiring) has no test. Related but distinct: `Llm.node`'s truncation-detecting
+  `mapError` has a `case other => other` fallthrough that is dead code today,
+  not defensive code that is merely unexercised — `structured`'s and `text`'s
+  `decode` closures only ever produce `Malformed` or succeed, so nothing
+  currently reaches that arm. Fine to keep for a future error shape; "correct
+  but currently unreachable" is the honest label, not "defensive."
 - **`JsonSchema`'s permissive fallback.** Sum types with data-carrying cases,
   `Either`, tuples, and schemas recursing past the first `Lazy` unwrapping all
   render as a permissive `{}` rather than failing derivation. Right while the
