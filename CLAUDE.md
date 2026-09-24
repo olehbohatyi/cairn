@@ -453,16 +453,20 @@ Recorded at the code that would change, not just here.
   concurrency test failed with that error in 3 of 3 targeted runs. Giving each
   writer its own temp file and still removing the lock exposes the second,
   silent one: a stale snapshot overwrites a fuller fixture, leaving 5 to 9 of
-  16 entries (the test failed in 4 of 6 runs and passed in 2, so it catches
-  that race only probabilistically). With the lock present the spec passed in
-  6 of 6 (small samples). Limits, on purpose:
-  only successful responses are recorded, so a transient failure never becomes
-  a fixture; a request matches by its exact text, so a prompt with a timestamp
-  or random id will never replay (nodes should keep prompts deterministic);
-  numbers match by printed form, so a hand-edited `1.5` written as `1.50` no
-  longer matches; one process only (atomic rename, no cross-process lock); no
-  streaming. Failures reuse `LlmError.Rejected` rather than adding a sixth case
-  for test tooling.
+  16 entries. That race is timing-dependent: in 4 of 6 runs the final fixture
+  was missing entries and the test failed; in the other 2 the final fixture
+  held all 16 and the test correctly passed. The test reads only the final
+  file, so a green run means nothing was lost in the end. A stale write that a
+  later, fuller write happened to overwrite would not be visible to it. With
+  the lock present the spec passed in 6 of 6 (small samples).
+
+  Limits, on purpose: only successful responses are recorded, so a transient
+  failure never becomes a fixture; a request matches by its exact text, so a
+  prompt with a timestamp or random id will never replay (nodes should keep
+  prompts deterministic); numbers match by printed form, so a hand-edited `1.5`
+  written as `1.50` no longer matches; one process only (atomic rename, no
+  cross-process lock); no streaming. Failures reuse `LlmError.Rejected` rather
+  than adding a sixth case for test tooling.
 - **`JsonSchema`'s permissive fallback.** Sum types with data-carrying cases,
   `Either`, tuples, and schemas recursing past the first `Lazy` unwrapping all
   render as a permissive `{}` rather than failing derivation. Right while the
