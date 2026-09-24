@@ -122,13 +122,16 @@ Swap one line and the whole workflow becomes an offline unit test:
 
 ```scala
 claim.withCheckpoints(InMemory.store)
-     .provide(Llm.recorded("fixtures/claim-happy-path.json"))
+     .provide(RecordingLlmClient.replay("fixtures/claim-happy-path.json"))
 ```
 
-`cairn-testkit` ships a recording client that captures request/response pairs on
-first run and replays them afterwards. The suite runs in milliseconds, costs
-nothing, and is deterministic. This is not a testing afterthought — it was built
-in week three for exactly the reason you are thinking.
+`cairn-testkit` ships `RecordingLlmClient`. Wrap a real client once with
+`RecordingLlmClient.record(path)` and it writes each response to a JSON fixture;
+from then on `RecordingLlmClient.replay(path)` answers from that file. Replay
+never falls through to a live client: a request it has not seen is a typed
+error, so a fresh checkout cannot quietly spend money. Spend is computed from
+the recorded token counts, so budget behaviour is testable offline too. The
+suite runs in milliseconds, costs nothing, and is deterministic.
 
 ## Persistence backends
 

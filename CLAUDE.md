@@ -268,9 +268,12 @@ Violations of these are review-blocking regardless of how the code reads.
 Build the recording layer early — before it exists, tests either cost money or
 are nondeterministic, and they will not get written.
 
-`RecordingLlmClient` writes request/response pairs to JSON on first run and
-replays after. The full suite runs offline in seconds. This doubles as a
-shipped feature: users want it too.
+`RecordingLlmClient` (in `testkit`) has two explicit modes. `record(path)` wraps
+a real `LlmClient` and writes its successful responses to a JSON fixture;
+`replay(path)` answers from that file and never calls anything else. There is
+deliberately no "record if the file is missing" mode: a fresh CI checkout would
+then spend money and go nondeterministic silently. The full suite runs offline
+in seconds. This doubles as a shipped feature: users want it too.
 
 Crash-recovery tests kill the interpreter mid-graph under testcontainers
 Postgres and assert that committed nodes are not re-executed.
@@ -287,14 +290,11 @@ Postgres and assert that committed nodes are not re-executed.
 | 6 | One full example, docs site, publish `0.1.0` |
 
 `testkit` + recorded fixtures did not fit Week 3 alongside `Verify` and `Loop`.
-Parked as its own unit of work rather than wedged into a week it doesn't fit —
-real, owed scope (the recording `LlmClient` the README promises), not dropped.
-Not yet assigned a week. `Anthropic`'s untested transport was once listed here
-as `testkit`'s job; it was closed inside `llm`'s own tests instead, because a
-recorder above `LlmClient` cannot reach `decode` (see Open decisions). Open for
-the recorder's design, not decided: whether a replayed call reports its
-recorded token cost through `Cost.report`. Leaning yes, since otherwise a
-budget ceiling cannot be exercised offline.
+It was parked as its own unit of work and has since been built: see
+`RecordingLlmClient` under Test strategy and its Open decisions bullet.
+`Anthropic`'s untested transport was once listed here as `testkit`'s job; it
+was closed inside `llm`'s own tests instead, because a recorder above
+`LlmClient` cannot reach `decode`.
 
 Week 4 is the one that slips. If motivation stalls there, the accepted fallback
 is to cut our own Postgres store from v1 and ship with `dbos4s` as the only
@@ -429,6 +429,40 @@ Recorded at the code that would change, not just here.
   `decode` closures only ever produce `Malformed` or succeed, so nothing
   currently reaches that arm. Fine to keep for a future error shape; "correct
   but currently unreachable" is the honest label, not "defensive."
+- **`RecordingLlmClient`: built; cost is derived at replay, not stored.**
+  `Cost.report` is called by `Llm.node` from `model.cost(response.tokens)`, not
+  by any `LlmClient`, so a replayed call reports spend by construction and a
+  fixture needs only token counts. It carries no `Money` and no currency, so
+  replay cannot introduce a currency mismatch; the currency is whatever
+  `Model.cost` returns (`"USD"` today). Consequence, deliberate: a test that
+  asserts an exact spend follows the model's price table and changes when a
+  `Model` is repriced; a fixture stays valid, since prices are not part of the
+  request key. Verified in `RecordingLlmClientSpec` (18 tests): spend
+  `Money(110, "USD")` from 100000/200000 tokens, the fixture text containing no
+  `USD`, `cents` or `cost`, and `Money(220, "USD")` after repricing. The budget
+  interpreter that would compare that spend to a ceiling is still unbuilt, and
+  `Money.>` still throws on a currency mismatch; that question stays where the
+  `Spend` bullet above puts it. Also checked by breaking the recorder nine
+  ways. Eight (call order, the exhausted case, prices leaking into the key,
+  starting from an empty fixture, `stop_reason`, the version check, `system`
+  missing from the key, and no lock around writes) were each caught by a test.
+  The ninth, dropping the key's decode round trip, was not caught, because
+  that round trip was redundant, so it was removed. The write lock guards
+  against two different races, which the runs separated. Without it, writers
+  collide on the shared `.tmp` file and a `Files.move` fails loudly: the
+  concurrency test failed with that error in 3 of 3 targeted runs. Giving each
+  writer its own temp file and still removing the lock exposes the second,
+  silent one: a stale snapshot overwrites a fuller fixture, leaving 5 to 9 of
+  16 entries (the test failed in 4 of 6 runs and passed in 2, so it catches
+  that race only probabilistically). With the lock present the spec passed in
+  6 of 6 (small samples). Limits, on purpose:
+  only successful responses are recorded, so a transient failure never becomes
+  a fixture; a request matches by its exact text, so a prompt with a timestamp
+  or random id will never replay (nodes should keep prompts deterministic);
+  numbers match by printed form, so a hand-edited `1.5` written as `1.50` no
+  longer matches; one process only (atomic rename, no cross-process lock); no
+  streaming. Failures reuse `LlmError.Rejected` rather than adding a sixth case
+  for test tooling.
 - **`JsonSchema`'s permissive fallback.** Sum types with data-carrying cases,
   `Either`, tuples, and schemas recursing past the first `Lazy` unwrapping all
   render as a permissive `{}` rather than failing derivation. Right while the
