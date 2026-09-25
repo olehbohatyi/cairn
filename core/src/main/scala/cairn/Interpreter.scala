@@ -7,8 +7,9 @@ import zio.schema.Schema
  * Executes a graph, committing a checkpoint after every [[Node.Effect]] and replaying any that
  * already committed for this `runId`.
  *
- * This is the only interpreter. Budget, tiering and tracing arrive as layers *over* this one
- * (CLAUDE.md, "What wraps the graph at run time"); running without persistence is
+ * This is the only interpreter. A [[Budget]] is enforced here, at the commit sites, from ambient
+ * configuration set by `Budget.within` around a call to `run`; tiering and tracing arrive as layers
+ * *over* this one (CLAUDE.md, "What wraps the graph at run time"). Running without persistence is
  * `CheckpointStore.none`, not a second implementation.
  *
  * `Gate` is not wired yet (Week 5). Reaching it is a defect, not a silent no-op - see
@@ -115,54 +116,56 @@ object Interpreter:
               )
 
           case None =>
-            for
-              outcome <- Cost.ref.locally(Spend.empty)(n.run(input).either <*> Cost.ref.get)
-              (rawResult, spend) = outcome
-              now <- Clock.instant
-              result <- rawResult match
-                case Left(e) =>
-                  // Best-effort: a store hiccup while recording a failed
-                  // attempt must never mask the real failure it's trying to
-                  // record. `.ignore` discards any recordAttempt error.
-                  recordFailedAttempt(store, runId, n.id, attempt, spend, now) *>
-                    ZIO.fail(GraphError.NodeFailed(n.id, e))
-
-                case Right(value) =>
-                  val dynamic = n.outputSchema.toDynamic(value)
-                  val bytes = CheckpointSize.approxBytes(dynamic)
-                  if bytes > CheckpointSize.MaxApproxBytes then
-                    // The computation succeeded and billed real tokens, but
-                    // nothing usable can be committed - treat it the same
-                    // as a failure for audit purposes so the spend is not
-                    // silently lost a second way.
+            Budget.spending(store, runId, n.id) {
+              for
+                outcome <- Cost.ref.locally(Spend.empty)(n.run(input).either <*> Cost.ref.get)
+                (rawResult, spend) = outcome
+                now <- Clock.instant
+                result <- rawResult match
+                  case Left(e) =>
+                    // Best-effort: a store hiccup while recording a failed
+                    // attempt must never mask the real failure it's trying to
+                    // record. `.ignore` discards any recordAttempt error.
                     recordFailedAttempt(store, runId, n.id, attempt, spend, now) *>
-                      ZIO.fail(
-                        GraphError.StoreFailed(
-                          n.id,
-                          StoreError.ValueTooLarge(
-                            runId,
-                            checkpointId,
-                            bytes,
-                            CheckpointSize.MaxApproxBytes
+                      ZIO.fail(GraphError.NodeFailed(n.id, e))
+
+                  case Right(value) =>
+                    val dynamic = n.outputSchema.toDynamic(value)
+                    val bytes = CheckpointSize.approxBytes(dynamic)
+                    if bytes > CheckpointSize.MaxApproxBytes then
+                      // The computation succeeded and billed real tokens, but
+                      // nothing usable can be committed - treat it the same
+                      // as a failure for audit purposes so the spend is not
+                      // silently lost a second way.
+                      recordFailedAttempt(store, runId, n.id, attempt, spend, now) *>
+                        ZIO.fail(
+                          GraphError.StoreFailed(
+                            n.id,
+                            StoreError.ValueTooLarge(
+                              runId,
+                              checkpointId,
+                              bytes,
+                              CheckpointSize.MaxApproxBytes
+                            )
                           )
                         )
-                      )
-                  else
-                    store
-                      .commit(
-                        Checkpoint(
-                          runId = runId,
-                          nodeId = checkpointId,
-                          attempt = attempt,
-                          value = dynamic,
-                          cost = spend.cost,
-                          tokens = spend.tokens,
-                          committedAt = now
+                    else
+                      store
+                        .commit(
+                          Checkpoint(
+                            runId = runId,
+                            nodeId = checkpointId,
+                            attempt = attempt,
+                            value = dynamic,
+                            cost = spend.cost,
+                            tokens = spend.tokens,
+                            committedAt = now
+                          )
                         )
-                      )
-                      .mapError(GraphError.StoreFailed(n.id, _))
-                      .as(value)
-            yield result
+                        .mapError(GraphError.StoreFailed(n.id, _))
+                        .as(value)
+              yield result
+            }
         }
     }
 
@@ -232,48 +235,74 @@ object Interpreter:
       attempt: Attempt,
       path: Path
   ): ZIO[R & CheckpointStore, GraphError[E], Boolean] =
+    val judged: ZIO[R, GraphError[E], Boolean] = n.timeout match
+      case None =>
+        n.judge.check(output).mapError(GraphError.NodeFailed(n.id, _))
+      case Some(d) =>
+        n.judge
+          .check(output)
+          .mapError(GraphError.NodeFailed(n.id, _))
+          .timeout(d)
+          .flatMap {
+            case Some(v) => ZIO.succeed(v)
+            case None => ZIO.fail(GraphError.JudgeTimedOut(n.id, d))
+          }
+    checkedVerdict(n.id, path.qualify(NodeId(s"${n.id.value}/judge")), runId, attempt, judged)
+
+  /**
+   * The shared cache-miss path for a checkpointed verdict (a `Loop`'s `accept`, a `Verify`'s
+   * `judge`): replay a committed verdict, otherwise compute it under its own `Cost.ref` scope, then
+   * either record the failed attempt's spend or commit the verdict with its cost and tokens. The
+   * budget gate wraps only the compute-and-commit branch, like an `Effect`'s. Kept as one method so
+   * a verdict that costs money cannot be checkpointed without being counted and gated.
+   *
+   * A failed attempt is recorded under `verdictId`, the derived key, not the owning node's id.
+   */
+  private def checkedVerdict[R, E](
+      owner: NodeId,
+      verdictId: NodeId,
+      runId: RunId,
+      attempt: Attempt,
+      compute: ZIO[R, GraphError[E], Boolean]
+  ): ZIO[R & CheckpointStore, GraphError[E], Boolean] =
     ZIO.serviceWithZIO[CheckpointStore] { store =>
-      val judgeId = path.qualify(NodeId(s"${n.id.value}/judge"))
       store
-        .get(runId, judgeId, attempt)
-        .mapError(GraphError.StoreFailed(n.id, _))
+        .get(runId, verdictId, attempt)
+        .mapError(GraphError.StoreFailed(owner, _))
         .flatMap {
           case Some(committed) =>
             ZIO
               .fromEither(BooleanSchema.fromDynamic(committed.value))
               .mapError(reason =>
-                GraphError.StoreFailed(n.id, StoreError.DecodeFailed(runId, judgeId, reason))
+                GraphError.StoreFailed(owner, StoreError.DecodeFailed(runId, verdictId, reason))
               )
 
           case None =>
-            for
-              verdict <- n.timeout match
-                case None =>
-                  n.judge.check(output).mapError(GraphError.NodeFailed(n.id, _))
-                case Some(d) =>
-                  n.judge
-                    .check(output)
-                    .mapError(GraphError.NodeFailed(n.id, _))
-                    .timeout(d)
-                    .flatMap {
-                      case Some(v) => ZIO.succeed(v)
-                      case None => ZIO.fail(GraphError.JudgeTimedOut(n.id, d))
-                    }
-              now <- Clock.instant
-              _ <- store
-                .commit(
-                  Checkpoint(
-                    runId = runId,
-                    nodeId = judgeId,
-                    attempt = attempt,
-                    value = BooleanSchema.toDynamic(verdict),
-                    cost = None,
-                    tokens = None,
-                    committedAt = now
+            Budget.spending(store, runId, owner) {
+              for
+                outcome <- Cost.ref.locally(Spend.empty)(compute.either <*> Cost.ref.get)
+                (raw, spend) = outcome
+                now <- Clock.instant
+                verdict <- raw match
+                  case Left(error) =>
+                    recordFailedAttempt(store, runId, verdictId, attempt, spend, now) *>
+                      ZIO.fail(error)
+                  case Right(v) => ZIO.succeed(v)
+                _ <- store
+                  .commit(
+                    Checkpoint(
+                      runId = runId,
+                      nodeId = verdictId,
+                      attempt = attempt,
+                      value = BooleanSchema.toDynamic(verdict),
+                      cost = spend.cost,
+                      tokens = spend.tokens,
+                      committedAt = now
+                    )
                   )
-                )
-                .mapError(GraphError.StoreFailed(n.id, _))
-            yield verdict
+                  .mapError(GraphError.StoreFailed(owner, _))
+              yield verdict
+            }
         }
     }
 
@@ -315,39 +344,13 @@ object Interpreter:
       attempt: Attempt,
       path: Path
   ): ZIO[R & CheckpointStore, GraphError[E], Boolean] =
-    ZIO.serviceWithZIO[CheckpointStore] { store =>
-      val acceptId = path.qualify(NodeId(s"${n.id.value}/accept"))
-      store
-        .get(runId, acceptId, attempt)
-        .mapError(GraphError.StoreFailed(n.id, _))
-        .flatMap {
-          case Some(committed) =>
-            ZIO
-              .fromEither(BooleanSchema.fromDynamic(committed.value))
-              .mapError(reason =>
-                GraphError.StoreFailed(n.id, StoreError.DecodeFailed(runId, acceptId, reason))
-              )
-
-          case None =>
-            for
-              verdict <- n.accept(output).mapError(GraphError.NodeFailed(n.id, _))
-              now <- Clock.instant
-              _ <- store
-                .commit(
-                  Checkpoint(
-                    runId = runId,
-                    nodeId = acceptId,
-                    attempt = attempt,
-                    value = BooleanSchema.toDynamic(verdict),
-                    cost = None,
-                    tokens = None,
-                    committedAt = now
-                  )
-                )
-                .mapError(GraphError.StoreFailed(n.id, _))
-            yield verdict
-        }
-    }
+    checkedVerdict(
+      n.id,
+      path.qualify(NodeId(s"${n.id.value}/accept")),
+      runId,
+      attempt,
+      n.accept(output).mapError(GraphError.NodeFailed(n.id, _))
+    )
 
   private def notYetInterpreted[E](id: NodeId, when: String): IO[GraphError[E], Nothing] =
     ZIO.die(

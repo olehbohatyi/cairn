@@ -29,6 +29,15 @@ enum GraphError[+E]:
    */
   case JudgeTimedOut(nodeId: NodeId, timeout: Duration)
 
+  /**
+   * A [[Budget]] check could not compare the run's spend to its ceiling because they are priced in
+   * different currencies (or the spend itself mixed currencies). Seventh case, added with the
+   * budget check. Not folded into `BudgetExceeded`, which would claim a ceiling was crossed when
+   * nothing was compared, and not a `NodeFailed`, since no node's effect failed. `nodeId` is the
+   * node whose check found it; `mismatch.a` is the spend's currency and `mismatch.b` the ceiling's.
+   */
+  case BudgetCurrencyMismatch(nodeId: NodeId, mismatch: CurrencyMismatch)
+
 /**
  * `Suspended` is a *success* value, not an error — see CLAUDE.md, "Error model". A run that hits an
  * approval gate returns `Either[Suspended, O]`, never a `GraphError`.
@@ -45,11 +54,16 @@ final case class Money(cents: Long, currency: String):
     if currency == other.currency then Right(Money(cents + other.cents, currency))
     else Left(CurrencyMismatch(currency, other.currency))
 
+  /** Total ordering that reports a currency mismatch as a value; the budget check uses this. */
+  def compare(other: Money): Either[CurrencyMismatch, Int] =
+    if currency == other.currency then Right(java.lang.Long.compare(cents, other.cents))
+    else Left(CurrencyMismatch(currency, other.currency))
+
   /**
-   * Still `require`s matching currencies and throws on mismatch - the same defect `+` used to have,
-   * deliberately not fixed here: nothing calls it yet, and its natural caller (the budget
-   * interpreter's ceiling check) is where the right shape gets decided. See CLAUDE.md, Open
-   * decisions, `Spend` accumulation.
+   * Still `require`s matching currencies and throws on mismatch. Left that way on purpose:
+   * returning `false` on a mismatch would turn a comparison meant to stop a spend into a silent
+   * pass. Anything enforcing a limit must use [[compare]], which is what [[Budget]] does; nothing
+   * else calls this. See CLAUDE.md, Open decisions, `Spend` accumulation.
    */
   def >(other: Money): Boolean =
     require(currency == other.currency, s"currency mismatch: $currency vs ${other.currency}")

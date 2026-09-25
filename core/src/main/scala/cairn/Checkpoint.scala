@@ -125,6 +125,15 @@ trait CheckpointStore:
 
   def listAttempts(runId: RunId): IO[StoreError, Chunk[AttemptRecord]]
 
+  /**
+   * The cost of every checkpoint and every attempt record of this run, and nothing else: what a
+   * [[Budget]] sums. Exists so that check does not read every committed value on every node - a
+   * measured cost, not a guess: against Postgres a 100-node run of 100 KB values took 23 s with
+   * `list` and 0.56 s with no budget (CLAUDE.md, "What wraps the graph at run time"). Entries with
+   * no cost are omitted; order is unspecified.
+   */
+  def costs(runId: RunId): IO[StoreError, Chunk[Money]]
+
 object CheckpointStore:
 
   /**
@@ -141,5 +150,6 @@ object CheckpointStore:
     def recordAttempt(record: AttemptRecord): IO[StoreError, Unit] = ZIO.unit
     def listAttempts(runId: RunId): IO[StoreError, Chunk[AttemptRecord]] =
       ZIO.succeed(Chunk.empty)
+    def costs(runId: RunId): IO[StoreError, Chunk[Money]] = ZIO.succeed(Chunk.empty)
 
   val noneLayer: ULayer[CheckpointStore] = ZLayer.succeed(none)

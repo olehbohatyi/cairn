@@ -62,6 +62,13 @@ final class InMemoryStore(
   def listAttempts(runId: RunId): IO[StoreError, Chunk[AttemptRecord]] =
     attempts.get.map(_.filter(_.runId == runId))
 
+  def costs(runId: RunId): IO[StoreError, Chunk[Money]] =
+    for
+      committed <- checkpoints.get
+      recorded <- attempts.get
+    yield Chunk.fromIterable(committed.values.filter(_.runId == runId).flatMap(_.cost)) ++
+      recorded.filter(_.runId == runId).flatMap(_.cost)
+
 object InMemoryStore:
   final private[store] case class Key(runId: RunId, nodeId: NodeId, attempt: Attempt)
 

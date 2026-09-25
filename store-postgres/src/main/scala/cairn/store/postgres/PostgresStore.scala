@@ -131,6 +131,19 @@ final class PostgresStore private (ds: DataSource) extends CheckpointStore:
       }
     }()
 
+  def costs(runId: RunId): IO[StoreError, Chunk[Money]] =
+    io { conn =>
+      Using.resource(conn.prepareStatement(SelectCosts)) { ps =>
+        ps.setString(1, runId.value)
+        ps.setString(2, runId.value)
+        Using.resource(ps.executeQuery()) { rs =>
+          val found = Chunk.newBuilder[Money]
+          while rs.next() do found += Money(rs.getLong("cost_cents"), rs.getString("currency"))
+          found.result()
+        }
+      }
+    }()
+
   /**
    * Runs `f` on a pooled connection on the blocking pool. `recover` claims the errors this call
    * knows how to type; anything else is logged with its cause and becomes [[StoreError.Backend]].
@@ -273,6 +286,13 @@ object PostgresStore:
   private val InsertAttempt =
     "INSERT INTO cairn_attempt (run_id, node_id, attempt, outcome, cost_cents, currency, " +
       "input_tokens, output_tokens, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+
+  // Money columns only: no `value`, so nothing is JSON-decoded and large values are never read.
+  private val SelectCosts =
+    "SELECT cost_cents, currency FROM cairn_checkpoint WHERE run_id = ? " +
+      "AND cost_cents IS NOT NULL AND currency IS NOT NULL " +
+      "UNION ALL SELECT cost_cents, currency FROM cairn_attempt WHERE run_id = ? " +
+      "AND cost_cents IS NOT NULL AND currency IS NOT NULL"
 
   private val SelectAttempts =
     "SELECT run_id, node_id, attempt, outcome, cost_cents, currency, input_tokens, " +

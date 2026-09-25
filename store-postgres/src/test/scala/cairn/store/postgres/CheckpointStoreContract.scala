@@ -199,6 +199,36 @@ object CheckpointStoreContract:
           )
         }
       },
+      test("costs holds the cost of every checkpoint and attempt of a run, and nothing else") {
+        val runId = RunId("c-costs")
+        val other = RunId("c-costs-other")
+        val attempt = AttemptRecord(
+          runId,
+          NodeId("n"),
+          Attempt.first,
+          AttemptRecord.Outcome.Failed,
+          Some(Money(20, "USD")),
+          None,
+          t0
+        )
+        withStore { store =>
+          for
+            _ <- store.commit(checkpoint(runId, "paid1").copy(cost = Some(Money(30, "USD"))))
+            _ <- store.commit(checkpoint(runId, "paid2").copy(cost = Some(Money(7, "EUR"))))
+            _ <- store.commit(checkpoint(runId, "free"))
+            _ <- store.recordAttempt(attempt)
+            _ <- store.recordAttempt(attempt.copy(cost = None))
+            _ <- store.commit(checkpoint(other, "paid").copy(cost = Some(Money(999, "USD"))))
+            costs <- store.costs(runId)
+          yield assertTrue(
+            costs.toSet == Set(Money(30, "USD"), Money(7, "EUR"), Money(20, "USD")),
+            costs.size == 3
+          )
+        }
+      },
+      test("costs is empty for a run that has none") {
+        withStore(_.costs(RunId("c-costs-none")).map(costs => assertTrue(costs.isEmpty)))
+      },
       test("attempt records round trip in insertion order, several for one key") {
         val runId = RunId("c-attempts")
         val failed = AttemptRecord(

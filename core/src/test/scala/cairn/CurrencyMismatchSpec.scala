@@ -22,6 +22,16 @@ object CurrencyMismatchSpec extends ZIOSpecDefault:
     test("Money.+ on different currencies is a typed Left, not an exception") {
       assertTrue(Money(1, "USD") + Money(1, "EUR") == Left(CurrencyMismatch("USD", "EUR")))
     },
+    test("Money.compare orders amounts in one currency") {
+      assertTrue(
+        Money(1, "USD").compare(Money(2, "USD")) == Right(-1),
+        Money(2, "USD").compare(Money(2, "USD")) == Right(0),
+        Money(3, "USD").compare(Money(2, "USD")) == Right(1)
+      )
+    },
+    test("Money.compare reports different currencies as a value, spend first") {
+      assertTrue(Money(1, "USD").compare(Money(1, "EUR")) == Left(CurrencyMismatch("USD", "EUR")))
+    },
     test("Spend.+ carries the mismatch through instead of throwing") {
       val usd = Spend(Some(Money(1, "USD")), Some(TokenCount(1, 1)))
       val eur = Spend(Some(Money(1, "EUR")), Some(TokenCount(2, 2)))
