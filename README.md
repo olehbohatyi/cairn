@@ -141,10 +141,10 @@ suite runs in milliseconds, costs nothing, and is deterministic.
 | `cairn-store-postgres` | Postgres over JDBC | the default |
 | `cairn-store-dbos` | [DBOS](https://github.com/dbos-inc) via `dbos4s` | teams already running DBOS |
 
-`CheckpointStore` is a six-method trait — `get`/`commit`/`list`/`delete` for
-checkpoints, plus `recordAttempt`/`listAttempts` for the audit trail of what a
-failed attempt cost. Writing one for your own store is still close to an
-afternoon.
+`CheckpointStore` is a seven-method trait — `get`/`commit`/`list`/`delete` for
+checkpoints, `recordAttempt`/`listAttempts` for the audit trail of what a failed
+attempt cost, and `costs` for what a budget sums. Writing one for your own store
+is still close to an afternoon.
 
 ## Relationship to other tools
 

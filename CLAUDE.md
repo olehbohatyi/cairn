@@ -94,7 +94,14 @@ enum GraphError[+E]:
   case Exhausted(nodeId: NodeId, attempts: Int)
   case StoreFailed(nodeId: NodeId, error: StoreError)
   case JudgeTimedOut(nodeId: NodeId, timeout: Duration)
+  case BudgetCurrencyMismatch(nodeId: NodeId, mismatch: CurrencyMismatch)
 ```
+
+`BudgetCurrencyMismatch` is a seventh case, added with the budget check. It
+means a ceiling and the run's spend could not be compared because they are in
+different currencies (`mismatch.a` is the spend's, `mismatch.b` the ceiling's).
+Not folded into `BudgetExceeded`, which would claim a ceiling was crossed when
+nothing was compared, and not a `NodeFailed`, since no node's effect failed.
 
 `JudgeTimedOut` is a sixth case, added when `Verify` gained an optional
 `timeout`. Distinct from `NodeFailed` because the judge's own effect never
@@ -149,6 +156,106 @@ close this — the email provider is not in our transaction. Mitigation: every
 `Effect` receives an idempotency key derived from `(runId, nodeId, attempt)`,
 easy to pass through to Stripe, SES or an upsert. Document this prominently;
 the honest treatment is a credibility signal.
+
+## What wraps the graph at run time
+
+`Interpreter` is the only interpreter. A **budget** is enforced inside it, at
+the commit sites, from ambient configuration; tiering and tracing, when they
+arrive, wrap it from outside.
+
+```scala
+Budget.within(Budget.usd(0.40))(Interpreter.run(graph, input, runId))
+```
+
+**Why ambient configuration, not a service in `R` or a second entry point.**
+`Interpreter.run` had 47 call sites. A `BudgetGuard` in `R` breaks every one,
+because ZIO has no optional service; `CheckpointStore` earned its place in `R`
+by being required from the start, which a later optional concern cannot claim.
+A second, bounded entry point duplicates the mechanism. `Budget.ref` is a
+`FiberRef` set only through `Budget.within` (which restores it), the same
+precedent as `Cost.ref`. It is read-only configuration, not aggregation, so
+invariant #8 holds: the total is re-summed from the store every time. Forked
+`FanOut` branches inherit the value at fork time (tested). Default `FiberRef`
+semantics also copy a child's own `set` back to its parent on `join` (checked,
+not assumed); nothing here sets it that way, and it must stay that way.
+
+**Where it is enforced.** One helper, `Budget.spending`, wraps only the
+cache-miss branch of every path that commits new spend: an `Effect`, and the
+shared verdict path used by a `Loop`'s `accept` and a `Verify`'s `judge`. The
+replay branch is never gated: it costs nothing new, and gating it would strand
+a resumed run that had already reached its ceiling. Two checks:
+
+- *Before* the node runs: refuse if spend has already reached the ceiling
+  (`>=`). Exact, from committed history, no estimate.
+- *After* it commits: fail if spend now exceeds the ceiling (`>`). The node's
+  checkpoint is already committed, so its spend is never lost and a resume with
+  a higher ceiling replays it.
+
+**The total** is `CheckpointStore.costs(runId)`: the cost of every checkpoint
+and every attempt record, values never read. Correct after a crash with no
+counter to rebuild. `costs` is the seventh store method, added because a
+measurement said so: against real Postgres, a budgeted run summing with `list`
+took 6.1 s for 50 nodes of 100 KB and 23.1 s for 100, against 0.27 s and 0.56 s
+unbudgeted in the same run (quadratic in value size). In a second run, with
+`costs`, the same chains took 0.51 s and 0.85 s against that run's own
+unbudgeted 0.30 s and 0.66 s. The unbudgeted baseline moved by up to 17%
+between the two runs, which is the noise floor here. The residual overhead is
+about 2–5 ms per node (1.9 to 4.8 ms across five chain shapes) for the two extra
+queries. One machine, `postgres:16-alpine`, medians of three.
+
+**Verified** by `BudgetSpec` (20 tests, against `InMemoryStore`), and by `costs`
+in the store contract against both stores and real Postgres. The machinery was
+broken eleven ways, each caught by a test written for it: the pre-run gate
+removed, the post-commit check removed, `>=` weakened to `>`, attempt spend not
+summed, the ceiling never restored, the replay branch of `effect` gated, the
+replay branch of the verdict path gated, the verdict checkpoint dropping its
+cost, a failed verdict's spend not recorded, the verdict compute outside its own
+cost scope, and the post-check also running after a failed body. Not run: a
+budgeted graph end to end against real Postgres. The probe there measured
+timing only.
+
+**Limits, stated so they are not rediscovered:**
+
+- **A soft bound between nodes, not a hard cap during one.** A single node's
+  cost is only known after it runs, so one runaway node can blow through the
+  ceiling before anything can stop it. `LlmRequest.maxTokens` gives a worst-case
+  output bound, so a conservative pre-call check inside `Llm.node` is possible
+  (input tokens are not bounded without a tokenizer); that is later work.
+- **`FanOut` overshoots.** Branches spend concurrently and each is checked
+  after its own commit, so the overshoot is up to one node per branch in flight.
+  For two 30-cent branches under a 50-cent ceiling both run and the run fails
+  with `BudgetExceeded(60, 50)`. Trials do not prove that: 50 clean runs bound a
+  divergence rate at about 6% (95%). It follows from the ordering: whichever
+  branch commits last runs its post-check after both commits, so it always sees
+  both spends. Fail-fast `foreachPar` then discards siblings, as it already does.
+- **Spend from a node that crashes before its commit is unrecoverable.** It is
+  recorded nowhere; no library can close that.
+- **A node that spends past the ceiling and then fails reports its own failure,
+  not `BudgetExceeded`.** The post-check runs only after a body that succeeded,
+  so the error is `NodeFailed` (`StoreFailed` for an oversize value), and the
+  overspend is caught by the next execution's pre-check, which refuses to start
+  it. Enforcement lags by one failed execution: a caller that retries on
+  `NodeFailed` is stopped at the first retry, so the overshoot is bounded by one
+  failed node's spend, which is recorded as an attempt and counted. Tested for an
+  `Effect`, an `accept` and a `judge`.
+- **A resumed run whose every node is already committed completes even if over
+  its ceiling.** It spends nothing new. The `BudgetExceeded` was reported by the
+  run that crossed the line, not repeated.
+- **At exactly the ceiling, further nodes are refused, free ones included.**
+  `BudgetExceeded(50, 50)` means the ceiling was reached, not passed.
+- **Currency is checked at run time.** A ceiling and a spend in different
+  currencies is `BudgetCurrencyMismatch`. It cannot be checked when the graph is
+  built: `Node.Effect` is `(id, run, outputSchema)` and carries no currency, so
+  the model that prices a node is invisible to the graph. Static validation would
+  need a new field on `Effect`, an ADT change that needs its own sign-off.
+- **`Money.>` still throws on a mismatch, on purpose.** Returning `false` would
+  turn a comparison meant to stop a spend into a silent pass. The budget uses
+  `Money.compare`, which returns the mismatch as a value.
+
+**Not yet safe: cost precision.** `Model.cost` truncates to whole cents, so a
+typical call records as free: Haiku at 2000 in / 500 out is `Money(0, USD)`, and
+so is 1000 / 500; Sonnet at 2000 / 500 is 1 cent. A budget summed from those
+costs would never trip on such traffic. See Open decisions.
 
 ## Modules
 
@@ -381,30 +488,50 @@ Recorded at the code that would change, not just here.
   conflating them would let a failed attempt's data get replayed as if it had
   succeeded) is written via `CheckpointStore.recordAttempt` from `effect`'s
   failure branch, best-effort (`.ignore`d — a store hiccup while auditing a
-  failure must never mask the real failure). `listAttempts` reads them back;
-  nothing in `Interpreter` reads them itself yet — this is a pure audit trail,
-  not consumed by replay logic. `CheckpointStore` is six methods now, not
-  four; the README's "four methods, an afternoon" line has been updated to
-  match.
-- **`Spend` accumulation assumes single-currency pricing: crash FIXED, design
-  deferred.** `Money.+` and `Spend.+` return `Either[CurrencyMismatch, _]`,
-  and `Cost.report` is `IO[CurrencyMismatch, Unit]`, so a mixed-currency report
-  is a typed failure instead of a dead fiber (invariant #3). The node body
-  chooses what a mismatch means in its own error type: `Llm.node` maps it to
-  `LlmError.Rejected`; a `CurrencyMismatch` in a custom `E` surfaces as
-  `NodeFailed`. On a mismatch the accumulator is left unchanged, so the
-  mismatching spend is recorded nowhere, not even as an `AttemptRecord`.
-  Still open, on purpose: `Money.>` still `require`s matching currencies and
-  throws. Nothing calls it yet, and its natural caller is the budget
-  interpreter's ceiling check, where its shape gets decided. The real design
-  question is also open: whether the interpreter enforces one currency per
-  graph at construction time, using the static-validation property the graph
-  design exists to give. Deferred to the budget interpreter, which was named in
-  Week 1's "what wraps the graph" list and is still unbuilt. The live version
-  of this problem was the README's own pitch: `Model` prices in `"USD"` and the
-  example budgeted in EUR. The example now says `Budget.usd`. `store-postgres`
-  stores `Money` as `(cost_cents BIGINT, currency VARCHAR(3))`, not a fixed-currency
-  column, so a second currency later is not a migration.
+  failure must never mask the real failure). A failed `accept` or `judge` is
+  recorded the same way, under its derived key. `listAttempts` reads them back;
+  replay logic does not consume them, but a `Budget` counts their cost, through
+  `CheckpointStore.costs`. `CheckpointStore` is seven methods now, not four; the
+  README's "afternoon" line has been updated to match.
+- **`Spend` accumulation assumes single-currency pricing: FIXED as a typed
+  failure; construction-time validation not possible today.** `Money.+` and
+  `Spend.+` return `Either[CurrencyMismatch, _]`, and `Cost.report` is
+  `IO[CurrencyMismatch, Unit]`, so a mixed-currency report is a typed failure
+  instead of a dead fiber (invariant #3). The node body chooses what a mismatch
+  means in its own error type: `Llm.node` maps it to `LlmError.Rejected`; a
+  `CurrencyMismatch` in a custom `E` surfaces as `NodeFailed`. On a mismatch the
+  accumulator is left unchanged, so the mismatching spend is recorded nowhere,
+  not even as an `AttemptRecord`. The budget check compares with
+  `Money.compare` and reports `GraphError.BudgetCurrencyMismatch`, tested for a
+  EUR ceiling against USD spend (the README's own original pitch) and for spend
+  that mixes currencies within one run. `Money.>` still `require`s matching
+  currencies and throws, deliberately (see "What wraps the graph at run time");
+  nothing calls it. Validating one currency per graph when it is built is not
+  possible without a new field on `Node.Effect`, since the graph cannot see a
+  node's model. `store-postgres` stores `Money` as `(cost_cents BIGINT,
+  currency VARCHAR(3))`, not a fixed-currency column, so a second currency later
+  is not a migration.
+- **Cost precision: OPEN, and it makes a budget fail open.** `Model.cost` is
+  `(tokens * price) / 1_000_000` in whole cents, truncating. Measured:
+  `Model.haiku.cost(TokenCount(2000, 500))` and `(1000, 500)` are both
+  `Money(0, USD)`; `Model.sonnet.cost(TokenCount(2000, 500))` is 1 cent though
+  the exact figure is 1.35; `Model.opus` 6. A thousand calls of the first kind
+  cost roughly $0.45 and record as $0.00, so a `Budget` never trips on that
+  traffic, silently. A smaller fix was checked and does not work: keep `Money`
+  and the column, let `Spend` accumulate fractions, and round once when a
+  checkpoint is committed. `Llm.node` reports once per node and each node
+  commits its own checkpoint, so that is the same as rounding per call. For 100
+  nodes of Haiku 2000/500 the true cost is 45 cents; today records 0, rounding
+  once per node half-up records 0, and rounding up records 100. With three calls
+  per node the true cost is 135 and half-up records 100. The fractions are lost
+  between checkpoints, so a sub-cent amount has to be persisted. Options that
+  remain, none chosen: round up per call (fail-closed, but a 100-token call
+  counts as a full cent, overstating tiny calls by up to two orders of
+  magnitude); or make `Money`'s minor unit a millionth of the currency, which is
+  exact for the current price tables (whole micro-dollars per token: 1, 5, 3,
+  15, 75) but changes every `Money(...)` literal's meaning, the `cost_cents`
+  column, and `Money.usd`/`Money.eur`. Needs a decision before a budget can be
+  trusted with real traffic.
 - **`Anthropic`'s transport layer: COVERED against a fake `Client`, not against
   the provider.** `StructuredNodeSpec` stubs `LlmClient` above `decode`, so it
   never reached the status match. `AnthropicTransportSpec` (22 tests) now builds
@@ -440,12 +567,13 @@ Recorded at the code that would change, not just here.
   request key. Verified in `RecordingLlmClientSpec` (18 tests): spend
   `Money(110, "USD")` from 100000/200000 tokens, the fixture text containing no
   `USD`, `cents` or `cost`, and `Money(220, "USD")` after repricing. The budget
-  interpreter that would compare that spend to a ceiling is still unbuilt, and
-  `Money.>` still throws on a currency mismatch; that question stays where the
-  `Spend` bullet above puts it. Also checked by breaking the recorder nine
-  ways. Eight (call order, the exhausted case, prices leaking into the key,
-  starting from an empty fixture, `stop_reason`, the version check, `system`
-  missing from the key, and no lock around writes) were each caught by a test.
+  interpreter that compares that spend to a ceiling is built (see "What wraps
+  the graph at run time"); the recorded tokens still price to whole cents, so
+  the cost-precision bullet above applies to replay as much as to live calls.
+  Also checked by breaking the recorder nine ways. Eight (call order, the
+  exhausted case, prices leaking into the key, starting from an empty fixture,
+  `stop_reason`, the version check, `system` missing from the key, and no lock
+  around writes) were each caught by a test.
   The ninth, dropping the key's decode round trip, was not caught, because
   that round trip was redundant, so it was removed. The write lock guards
   against two different races, which the runs separated. Without it, writers
@@ -536,20 +664,17 @@ Recorded at the code that would change, not just here.
   checked once with the lock present (passed), not enough runs for a bound.
   Not worth a second test measuring the same thing with no demonstrated
   benefit; removed.
-- **Neither `Loop.accept` nor `Verify.judge` scope `Cost.ref` around their
-  invocation.** `effect` runs the node body inside `Cost.ref.locally(Spend.empty)(...)`
-  and reads the accumulated `Spend` back out to attach to the checkpoint;
-  `checkedAccept`'s call to `n.accept(output)` and `checkedJudge`'s call to
-  `n.judge.check(output)` do neither — both hardcode `cost = None, tokens =
-  None` unconditionally, even now that `checkedJudge` commits a real
-  `Checkpoint` for the verdict (Week 4) the same way `checkedAccept` always
-  has. A future LLM-based `accept` or `judge` (the README's whole
-  propose/validate pitch for `Loop`, and the fresh-context second-model pitch
-  for `Verify`, both point straight at this) would report spend into the
-  ambient `FiberRef` with nothing scoped to read it back — silently
-  uncounted, not merely unattributed, and worse than the already-fixed
-  failed-node-spend gap because this happens on an outright success with a
-  `cost` field sitting right there on the checkpoint, unused. Dormant today
-  because every `accept` and `judge` in this codebase is code-only. Fix is a
-  real design question — does `checkedAccept`/`checkedJudge` get their own
-  `locally`/`Cost.ref.get` pair mirroring `effect`'s — not done here.
+- **`Loop.accept` and `Verify.judge` spend: FIXED, with the budget check.** They
+  used to run outside any `Cost.ref` scope and hardcode `cost = None` on their
+  verdict checkpoint, so an LLM-backed judge's spend would have been silently
+  uncounted, and a budget would have been enforced by a check the judge could
+  bypass. Both now go through one method, `Interpreter.checkedVerdict`: the
+  compute runs under its own `Cost.ref.locally`, the verdict checkpoint carries
+  the cost and tokens, a failed attempt is recorded under the derived key, and
+  the whole cache-miss branch is inside `Budget.spending`. Tested with an
+  `accept` and a `judge` that report spend (counted, and stopping the run), with
+  an `accept` that spends then fails (recorded as an attempt), and with a resumed
+  over-budget run replaying both verdicts ungated. Dormant in real use until an
+  `accept` or `judge` calls a model, but no longer a hole when one does. Not
+  covered: a judge that times out after reporting spend, where the spend before
+  the interrupt is read back but no test asserts it.
