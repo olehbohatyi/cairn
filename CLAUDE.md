@@ -252,10 +252,9 @@ timing only.
   turn a comparison meant to stop a spend into a silent pass. The budget uses
   `Money.compare`, which returns the mismatch as a value.
 
-**Not yet safe: cost precision.** `Model.cost` truncates to whole cents, so a
-typical call records as free: Haiku at 2000 in / 500 out is `Money(0, USD)`, and
-so is 1000 / 500; Sonnet at 2000 / 500 is 1 cent. A budget summed from those
-costs would never trip on such traffic. See Open decisions.
+**Cost precision is fixed:** `Money`'s minor unit is a micro-unit, not a cent,
+so `Model.cost` is exact for today's price table, no division, no truncation.
+See Open decisions for what "fixed" does not cover.
 
 ## Modules
 
@@ -508,30 +507,47 @@ Recorded at the code that would change, not just here.
   currencies and throws, deliberately (see "What wraps the graph at run time");
   nothing calls it. Validating one currency per graph when it is built is not
   possible without a new field on `Node.Effect`, since the graph cannot see a
-  node's model. `store-postgres` stores `Money` as `(cost_cents BIGINT,
+  node's model. `store-postgres` stores `Money` as `(cost_micros BIGINT,
   currency VARCHAR(3))`, not a fixed-currency column, so a second currency later
   is not a migration.
-- **Cost precision: OPEN, and it makes a budget fail open.** `Model.cost` is
-  `(tokens * price) / 1_000_000` in whole cents, truncating. Measured:
-  `Model.haiku.cost(TokenCount(2000, 500))` and `(1000, 500)` are both
-  `Money(0, USD)`; `Model.sonnet.cost(TokenCount(2000, 500))` is 1 cent though
-  the exact figure is 1.35; `Model.opus` 6. A thousand calls of the first kind
-  cost roughly $0.45 and record as $0.00, so a `Budget` never trips on that
-  traffic, silently. A smaller fix was checked and does not work: keep `Money`
-  and the column, let `Spend` accumulate fractions, and round once when a
-  checkpoint is committed. `Llm.node` reports once per node and each node
-  commits its own checkpoint, so that is the same as rounding per call. For 100
-  nodes of Haiku 2000/500 the true cost is 45 cents; today records 0, rounding
-  once per node half-up records 0, and rounding up records 100. With three calls
-  per node the true cost is 135 and half-up records 100. The fractions are lost
-  between checkpoints, so a sub-cent amount has to be persisted. Options that
-  remain, none chosen: round up per call (fail-closed, but a 100-token call
-  counts as a full cent, overstating tiny calls by up to two orders of
-  magnitude); or make `Money`'s minor unit a millionth of the currency, which is
-  exact for the current price tables (whole micro-dollars per token: 1, 5, 3,
-  15, 75) but changes every `Money(...)` literal's meaning, the `cost_cents`
-  column, and `Money.usd`/`Money.eur`. Needs a decision before a budget can be
-  trusted with real traffic.
+- **Cost precision: FIXED.** `Money`'s minor unit is a micro-unit (a
+  millionth of the currency: a micro-dollar for `"USD"`), not a cent.
+  `Model.haiku.cost(TokenCount(2000, 500))` used to truncate to `Money(0,
+  USD)`, the same as `(1000, 500)`; both are now exact (`2000*1 + 500*5 =
+  4500` and `1000*1 + 500*5 = 3500` micro-dollars) with no division anywhere
+  in `Model.cost`. `Model`'s rates changed from cents-per-million-tokens
+  (`100, 500` / `300, 1500` / `1500, 7500`) to micro-dollars-per-token (`1,
+  5` / `3, 15` / `15, 75`) - the same real prices, exact in the new unit
+  because every current rate happens to be a whole number of micro-dollars.
+  A smaller fix was checked first and does not work: keep `Money` and the
+  column, let `Spend` accumulate fractions, round once at commit. `Llm.node`
+  reports once per node and each node commits its own checkpoint, so that is
+  the same as rounding per call - for 100 nodes of Haiku 2000/500 the true
+  cost was 45 cents and rounding once per node still recorded 0 (half-up) or
+  100 (ceiling), because the fraction is lost between checkpoints and a
+  sub-cent amount has to be persisted to survive. Round-up-per-call was also
+  ruled out: fail-closed, but a 100-token call would record as a full cent,
+  overstating tiny calls by up to two orders of magnitude. The chosen fix has
+  no such tradeoff for today's price table.
+
+  This was a real, if free, migration: nothing was deployed, so reinterpreting
+  every `Money(...)` literal and renaming `cost_cents` to `cost_micros`
+  (confirmed against a real Postgres column, not just the SQL string) cost
+  nothing. Against a database that already has the old schema, `migrate`'s
+  `CREATE TABLE IF NOT EXISTS` would not reinterpret those stored integers
+  and it would not backfill anything - it would no-op on a table that already
+  exists, and the next `commit` would fail outright with a real Postgres
+  error, `column "cost_micros" does not exist` (reproduced against a real
+  container: manually created the old `cost_cents` shape, ran the new store
+  against it, first commit failed exactly that way). The application would
+  stop working, not compute wrong numbers, until someone hand-`ALTER`s or
+  drops the table - a harder failure than "wrong data," but a louder and
+  safer one.
+
+  Not future-proof: exact only because the current four per-token rates
+  happen to be whole numbers of micro-dollars. A future model priced at a
+  fractional micro-dollar per token would truncate again, one order of
+  magnitude smaller than before.
 - **`Anthropic`'s transport layer: COVERED against a fake `Client`, not against
   the provider.** `StructuredNodeSpec` stubs `LlmClient` above `decode`, so it
   never reached the status match. `AnthropicTransportSpec` (22 tests) now builds
@@ -565,11 +581,12 @@ Recorded at the code that would change, not just here.
   asserts an exact spend follows the model's price table and changes when a
   `Model` is repriced; a fixture stays valid, since prices are not part of the
   request key. Verified in `RecordingLlmClientSpec` (18 tests): spend
-  `Money(110, "USD")` from 100000/200000 tokens, the fixture text containing no
-  `USD`, `cents` or `cost`, and `Money(220, "USD")` after repricing. The budget
-  interpreter that compares that spend to a ceiling is built (see "What wraps
-  the graph at run time"); the recorded tokens still price to whole cents, so
-  the cost-precision bullet above applies to replay as much as to live calls.
+  `Money(1_100_000, "USD")` from 100000/200000 tokens, the fixture text
+  containing no `USD`, `cents` or `cost`, and `Money(2_200_000, "USD")` after
+  repricing. The budget interpreter that compares that spend to a ceiling is
+  built (see "What wraps the graph at run time"), and cost precision is fixed
+  (see Open decisions), so a replayed call's spend is exact, the same as a live
+  call's.
   Also checked by breaking the recorder nine ways. Eight (call order, the
   exhausted case, prices leaking into the key, starting from an empty fixture,
   `stop_reason`, the version check, `system` missing from the key, and no lock
