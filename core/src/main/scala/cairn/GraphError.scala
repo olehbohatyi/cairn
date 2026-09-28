@@ -45,18 +45,22 @@ enum GraphError[+E]:
 final case class Suspended(runId: RunId, pendingNodeId: NodeId, reason: String)
 
 /**
- * Placeholder pending the budget interpreter (CLAUDE.md roadmap, Week 2). Deliberately minimal —
- * enough to compile `GraphError`, not a finished money type. Do not build currency conversion or
- * rounding logic on top of this until the budget interpreter actually needs it.
+ * `micros` is a millionth of one unit of `currency` - a micro-dollar for `"USD"`, a micro-euro for
+ * `"EUR"`. Not cents: cents could not represent a real per-token model price exactly (CLAUDE.md,
+ * Open decisions, cost precision - a $0.0000001/token-scale price truncated to whole cents records
+ * as zero). Micro-units are exact for every price in `Model`'s table today. Changing the minor unit
+ * is free only because nothing is deployed yet; once `store-postgres` holds real rows,
+ * reinterpreting every persisted `cost_micros` integer would be a real data migration, not a
+ * rename.
  */
-final case class Money(cents: Long, currency: String):
+final case class Money(micros: Long, currency: String):
   def +(other: Money): Either[CurrencyMismatch, Money] =
-    if currency == other.currency then Right(Money(cents + other.cents, currency))
+    if currency == other.currency then Right(Money(micros + other.micros, currency))
     else Left(CurrencyMismatch(currency, other.currency))
 
   /** Total ordering that reports a currency mismatch as a value; the budget check uses this. */
   def compare(other: Money): Either[CurrencyMismatch, Int] =
-    if currency == other.currency then Right(java.lang.Long.compare(cents, other.cents))
+    if currency == other.currency then Right(java.lang.Long.compare(micros, other.micros))
     else Left(CurrencyMismatch(currency, other.currency))
 
   /**
@@ -67,11 +71,11 @@ final case class Money(cents: Long, currency: String):
    */
   def >(other: Money): Boolean =
     require(currency == other.currency, s"currency mismatch: $currency vs ${other.currency}")
-    cents > other.cents
+    micros > other.micros
 
 object Money:
-  def eur(amount: Double): Money = Money(math.round(amount * 100), "EUR")
-  def usd(amount: Double): Money = Money(math.round(amount * 100), "USD")
+  def eur(amount: Double): Money = Money(math.round(amount * 1_000_000), "EUR")
+  def usd(amount: Double): Money = Money(math.round(amount * 1_000_000), "USD")
 
 /** Two amounts in different currencies were combined. cairn does no currency conversion. */
 final case class CurrencyMismatch(a: String, b: String)

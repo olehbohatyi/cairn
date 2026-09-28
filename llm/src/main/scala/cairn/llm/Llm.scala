@@ -8,18 +8,21 @@ import zio.schema.codec.JsonCodec
 
 /**
  * A model and its price. Price lives with the model because the budget interpreter needs it at the
- * call site - a model whose cost we cannot compute cannot be budgeted. Cents per million tokens, so
- * the arithmetic stays in `Long`.
+ * call site - a model whose cost we cannot compute cannot be budgeted. `inMicros`/`outMicros` are
+ * micro-dollars per token, not cents per million: cents per million truncated a real per-token
+ * price to zero (CLAUDE.md, Open decisions, cost precision). Micro-dollars are exact for this table -
+ * no division, no truncation, ever, for these four numbers - and `Money.micros` is the same unit,
+ * so `cost` is exact arithmetic, not a rounding.
  */
-final case class Model(id: String, inCents: Long, outCents: Long):
+final case class Model(id: String, inMicros: Long, outMicros: Long):
   def cost(t: TokenCount): Money =
-    Money((t.input * inCents + t.output * outCents) / 1_000_000L, "USD")
+    Money(t.input * inMicros + t.output * outMicros, "USD")
 
 object Model:
   // Check against current provider pricing before trusting a budget ceiling.
-  val haiku = Model("claude-haiku-4-5", 100, 500)
-  val sonnet = Model("claude-sonnet-5", 300, 1500)
-  val opus = Model("claude-opus-5", 1500, 7500)
+  val haiku = Model("claude-haiku-4-5", 1, 5)
+  val sonnet = Model("claude-sonnet-5", 3, 15)
+  val opus = Model("claude-opus-5", 15, 75)
 
 /**
  * One call, one reply. No conversation history: every cairn node is a fresh call by design, and the

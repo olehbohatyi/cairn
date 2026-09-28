@@ -14,21 +14,21 @@ object BudgetSpec extends ZIOSpecDefault:
 
   private given intSchema: Schema[Int] = Schema.primitive[Int]
 
-  private def pay(cents: Long, currency: String = "USD"): UIO[Unit] =
+  private def pay(amount: Long, currency: String = "USD"): UIO[Unit] =
     Cost
-      .report(Spend(Some(Money(cents, currency)), None))
+      .report(Spend(Some(Money(amount, currency)), None))
       .orDieWith(m => new AssertionError(m.toString))
 
-  /** An Effect that spends `cents` and counts its own executions. */
+  /** An Effect that spends `amount` and counts its own executions. */
   private def spends(
       id: String,
-      cents: Long,
+      amount: Long,
       calls: Ref[Int],
       currency: String = "USD"
   ): Node.Effect[Any, Nothing, Int, Int] =
-    Node.Effect(NodeId(id), i => calls.update(_ + 1) *> pay(cents, currency).as(i + 1), intSchema)
+    Node.Effect(NodeId(id), i => calls.update(_ + 1) *> pay(amount, currency).as(i + 1), intSchema)
 
-  private def ceiling(cents: Long): Budget = Budget(Money(cents, "USD"))
+  private def ceiling(amount: Long): Budget = Budget(Money(amount, "USD"))
 
   private def runWith[E, A](budget: Budget, node: Node[Any, E, Int, A], store: CheckpointStore) =
     Budget
@@ -344,7 +344,7 @@ object BudgetSpec extends ZIOSpecDefault:
           store <- InMemoryStore.make
           seen = Node.Effect[Any, Nothing, Int, Int](
             NodeId("seen"),
-            _ => Budget.ref.get.map(_.map(_.ceiling.cents.toInt).getOrElse(-1)),
+            _ => Budget.ref.get.map(_.map(_.ceiling.micros.toInt).getOrElse(-1)),
             intSchema
           )
           fan = Node.FanOut[Any, Nothing, Int, Int](

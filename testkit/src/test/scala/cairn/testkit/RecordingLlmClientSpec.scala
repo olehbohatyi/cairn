@@ -270,14 +270,16 @@ object RecordingLlmClientSpec extends ZIOSpecDefault:
             .provideEnvironment(ZEnvironment(rep))
           text <- readText(path)
         yield assertTrue(
-          spend == Spend(Some(Money(110, "USD")), Some(TokenCount(100000, 200000))),
+          spend == Spend(Some(Money(1_100_000, "USD")), Some(TokenCount(100000, 200000))),
           !text.contains("USD"),
           !text.contains("cents"),
           !text.contains("cost")
         )
       },
       test("repricing the model changes the replayed spend and leaves the fixture valid") {
-        val repriced = Llm(Model(Model.haiku.id, 200, 1000)).text[Int]("say")(i => s"say $i")
+        // Double Haiku's real per-token rate (1, 5 micro-dollars) - same $2.20 story as before the
+        // unit change, just expressed in micro-dollars instead of cents.
+        val repriced = Llm(Model(Model.haiku.id, 2, 10)).text[Int]("say")(i => s"say $i")
         for
           path <- fixture
           calls <- Ref.make(0)
@@ -287,7 +289,7 @@ object RecordingLlmClientSpec extends ZIOSpecDefault:
           spend <- Cost.ref
             .locally(Spend.empty)(repriced.run(1) *> Cost.ref.get)
             .provideEnvironment(ZEnvironment(rep))
-        yield assertTrue(spend.cost == Some(Money(220, "USD")))
+        yield assertTrue(spend.cost == Some(Money(2_200_000, "USD")))
       }
     )
   )

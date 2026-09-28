@@ -25,7 +25,7 @@ final case class PostgresConfig(
  * violation (SQLState `23505`) is what becomes [[StoreError.AlreadyCommitted]]. Never
  * `ON CONFLICT DO NOTHING` - that would let a losing worker believe it had committed.
  *
- * `Money` is stored as `(cost_cents BIGINT, currency VARCHAR(3))`, not a fixed-currency column, so
+ * `Money` is stored as `(cost_micros BIGINT, currency VARCHAR(3))`, not a fixed-currency column, so
  * a second currency later is not a migration. `VARCHAR`, not `CHAR`: `CHAR(3)` would hand back a
  * shorter code space-padded. The bound is three characters (ISO 4217); a longer code is rejected by
  * the database and surfaces as [[StoreError.Backend]].
@@ -62,7 +62,7 @@ final class PostgresStore private (ds: DataSource) extends CheckpointStore:
         ps.setString(2, checkpoint.nodeId.value)
         ps.setInt(3, checkpoint.attempt.value)
         ps.setString(4, DynamicValueJson.encode(checkpoint.value))
-        setOptLong(ps, 5, checkpoint.cost.map(_.cents))
+        setOptLong(ps, 5, checkpoint.cost.map(_.micros))
         setOptString(ps, 6, checkpoint.cost.map(_.currency))
         setOptLong(ps, 7, checkpoint.tokens.map(_.input))
         setOptLong(ps, 8, checkpoint.tokens.map(_.output))
@@ -100,7 +100,7 @@ final class PostgresStore private (ds: DataSource) extends CheckpointStore:
         ps.setString(2, record.nodeId.value)
         ps.setInt(3, record.attempt.value)
         ps.setString(4, record.outcome.toString)
-        setOptLong(ps, 5, record.cost.map(_.cents))
+        setOptLong(ps, 5, record.cost.map(_.micros))
         setOptString(ps, 6, record.cost.map(_.currency))
         setOptLong(ps, 7, record.tokens.map(_.input))
         setOptLong(ps, 8, record.tokens.map(_.output))
@@ -138,7 +138,7 @@ final class PostgresStore private (ds: DataSource) extends CheckpointStore:
         ps.setString(2, runId.value)
         Using.resource(ps.executeQuery()) { rs =>
           val found = Chunk.newBuilder[Money]
-          while rs.next() do found += Money(rs.getLong("cost_cents"), rs.getString("currency"))
+          while rs.next() do found += Money(rs.getLong("cost_micros"), rs.getString("currency"))
           found.result()
         }
       }
@@ -242,15 +242,15 @@ object PostgresStore:
 
   private val Ddl = List(
     """CREATE TABLE IF NOT EXISTS cairn_checkpoint (
-      |  run_id       TEXT        NOT NULL,
-      |  node_id      TEXT        NOT NULL,
-      |  attempt      INTEGER     NOT NULL,
-      |  value        JSON        NOT NULL,
-      |  cost_cents   BIGINT,
-      |  currency     VARCHAR(3),
+      |  run_id        TEXT        NOT NULL,
+      |  node_id       TEXT        NOT NULL,
+      |  attempt       INTEGER     NOT NULL,
+      |  value         JSON        NOT NULL,
+      |  cost_micros   BIGINT,
+      |  currency      VARCHAR(3),
       |  input_tokens  BIGINT,
       |  output_tokens BIGINT,
-      |  committed_at TIMESTAMPTZ NOT NULL,
+      |  committed_at  TIMESTAMPTZ NOT NULL,
       |  PRIMARY KEY (run_id, node_id, attempt)
       |)""".stripMargin,
     """CREATE TABLE IF NOT EXISTS cairn_attempt (
@@ -259,7 +259,7 @@ object PostgresStore:
       |  node_id       TEXT        NOT NULL,
       |  attempt       INTEGER     NOT NULL,
       |  outcome       TEXT        NOT NULL,
-      |  cost_cents    BIGINT,
+      |  cost_micros   BIGINT,
       |  currency      VARCHAR(3),
       |  input_tokens  BIGINT,
       |  output_tokens BIGINT,
@@ -269,7 +269,7 @@ object PostgresStore:
   )
 
   private val Columns =
-    "run_id, node_id, attempt, value::text AS value, cost_cents, currency, " +
+    "run_id, node_id, attempt, value::text AS value, cost_micros, currency, " +
       "input_tokens, output_tokens, committed_at"
 
   private val SelectOne =
@@ -280,22 +280,22 @@ object PostgresStore:
       "ORDER BY committed_at, node_id COLLATE \"C\", attempt"
 
   private val InsertCheckpoint =
-    "INSERT INTO cairn_checkpoint (run_id, node_id, attempt, value, cost_cents, currency, " +
+    "INSERT INTO cairn_checkpoint (run_id, node_id, attempt, value, cost_micros, currency, " +
       "input_tokens, output_tokens, committed_at) VALUES (?, ?, ?, ?::json, ?, ?, ?, ?, ?)"
 
   private val InsertAttempt =
-    "INSERT INTO cairn_attempt (run_id, node_id, attempt, outcome, cost_cents, currency, " +
+    "INSERT INTO cairn_attempt (run_id, node_id, attempt, outcome, cost_micros, currency, " +
       "input_tokens, output_tokens, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
 
   // Money columns only: no `value`, so nothing is JSON-decoded and large values are never read.
   private val SelectCosts =
-    "SELECT cost_cents, currency FROM cairn_checkpoint WHERE run_id = ? " +
-      "AND cost_cents IS NOT NULL AND currency IS NOT NULL " +
-      "UNION ALL SELECT cost_cents, currency FROM cairn_attempt WHERE run_id = ? " +
-      "AND cost_cents IS NOT NULL AND currency IS NOT NULL"
+    "SELECT cost_micros, currency FROM cairn_checkpoint WHERE run_id = ? " +
+      "AND cost_micros IS NOT NULL AND currency IS NOT NULL " +
+      "UNION ALL SELECT cost_micros, currency FROM cairn_attempt WHERE run_id = ? " +
+      "AND cost_micros IS NOT NULL AND currency IS NOT NULL"
 
   private val SelectAttempts =
-    "SELECT run_id, node_id, attempt, outcome, cost_cents, currency, input_tokens, " +
+    "SELECT run_id, node_id, attempt, outcome, cost_micros, currency, input_tokens, " +
       "output_tokens, recorded_at FROM cairn_attempt WHERE run_id = ? ORDER BY id"
 
   final private case class Row(
@@ -321,9 +321,9 @@ object PostgresStore:
 
   private def readMoney(rs: ResultSet): Option[Money] =
     for
-      cents <- optLong(rs, "cost_cents")
+      micros <- optLong(rs, "cost_micros")
       currency <- Option(rs.getString("currency"))
-    yield Money(cents, currency)
+    yield Money(micros, currency)
 
   private def readTokens(rs: ResultSet): Option[TokenCount] =
     for
