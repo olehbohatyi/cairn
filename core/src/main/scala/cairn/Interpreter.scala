@@ -81,8 +81,10 @@ object Interpreter:
 
   /**
    * Split out so the existential middle type `M` is bound by the method's own type parameter rather
-   * than inferred at the match site. `Seq` does not descend a path segment - see `Path`'s doc
-   * comment for why that is a known, narrower gap.
+   * than inferred at the match site. `left` and `right` each descend a positional segment
+   * (`"<id>#0"`, `"<id>#1"`), the same scheme `FanOut` already uses for its branches - two children
+   * of one `Seq` sharing a literal id no longer collide in the checkpoint store. See `Path`'s doc
+   * comment.
    */
   private def runSeq[R, E, I, M, O](
       n: Node.Seq[R, E, I, M, O],
@@ -91,7 +93,9 @@ object Interpreter:
       attempt: Attempt,
       path: Path
   ): ZIO[R & CheckpointStore, GraphError[E], O] =
-    run(n.left, input, runId, attempt, path).flatMap(mid => run(n.right, mid, runId, attempt, path))
+    run(n.left, input, runId, attempt, path.descend(s"${n.id.value}#0")).flatMap(mid =>
+      run(n.right, mid, runId, attempt, path.descend(s"${n.id.value}#1"))
+    )
 
   private def effect[R, E, I, O](
       n: Node.Effect[R, E, I, O],

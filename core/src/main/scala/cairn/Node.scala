@@ -37,9 +37,9 @@ object Node:
 
   /**
    * Sequential composition. `left` commits its checkpoint before `right` begins, so a crash between
-   * the two resumes at `right` without re-running `left`. Does not itself descend a [[Path]]
-   * segment - see `Path`'s doc comment for why that is a known, narrower gap rather than an
-   * oversight.
+   * the two resumes at `right` without re-running `left`. `left` and `right` each descend a
+   * positional [[Path]] segment (`"<id>#0"`, `"<id>#1"`), mirroring `FanOut`'s branch qualification -
+   * two children sharing a literal id no longer collide in the checkpoint store.
    */
   final case class Seq[R, E, I, M, O](
       id: NodeId,

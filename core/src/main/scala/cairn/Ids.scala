@@ -3,10 +3,11 @@ package cairn
 /**
  * Identifies a node within a graph. First component of a checkpoint key.
  *
- * Ids are path-qualified before they reach a store (see [[Path]]): `FanOut` branches by position,
- * nested `Loop`/`Verify` bodies by ancestor id. Not fully: two children of one `Seq` sharing a
- * literal id still collide in the checkpoint store and replay each other's output (CLAUDE.md, Open
- * decisions).
+ * Ids are path-qualified before they reach a store (see [[Path]]): `FanOut` branches and `Seq`'s
+ * `left`/`right` by position, nested `Loop`/`Verify` bodies by ancestor id - closing the node id
+ * collision gap for one graph (CLAUDE.md, Open decisions). Two separate `Interpreter.run` calls
+ * sharing a `RunId` and a literal root id would still collide; see that bullet for why that is a
+ * different, narrower case.
  */
 opaque type NodeId = String
 

@@ -10,16 +10,21 @@ import zio.Chunk
  * as a compound path string instead of the id they actually wrote in their graph.
  *
  * Fixes the node id collision gap (CLAUDE.md, Open decisions): two `FanOut` branches sharing a
- * stated id, or a sub-graph reused under two differently named wrapper nodes, now land at distinct
- * store keys instead of silently replaying each other's output.
+ * stated id, two children of one `Seq` sharing a literal id, or a sub-graph reused under two
+ * differently named wrapper nodes, all now land at distinct store keys instead of silently
+ * replaying each other's output. `FanOut` and `Seq` both use positional (index-based) qualification -
+ * `"<id>#<index>"` - since a wrapper's own id is not enough to tell two same-named children apart;
+ * `Loop` and `Verify` descend their own id instead, since they have exactly one child position, so
+ * nothing there needs telling apart from a sibling.
  *
- * Deliberately partial, not a general solution: `Seq`'s `left`/`right` children share the same
- * descended path (neither adds a segment of its own), so two children of one `Seq` sharing a
- * literal id are still NOT disambiguated. Only `FanOut` gets positional (index-based)
- * qualification, since "two branches with the same name" was the explicitly named collision case; a
- * `Seq` with two identically-named children is a different, narrower mistake than either case
- * CLAUDE.md records, and nested disambiguation via ordinary path segments is not the whole answer
- * to it.
+ * Every reachable position in one graph is qualified by the chain of `Seq`/`FanOut`/`Loop`/`Verify`
+ * ancestors that leads to it, so two nodes sharing a literal id collide only if nothing on the path
+ * from the graph's root to each of them ever descends - which happens only at the root position
+ * itself (`qualify` is the identity there, see below). Two *separate* `Interpreter.run` calls given
+ * the same `RunId` and root nodes that happen to share a literal id still collide at that root
+ * position, and nothing enforces that a `RunId` is used for one graph only: with the same output
+ * type the second call silently replays the first graph's value. See CLAUDE.md, Open decisions,
+ * node id collisions.
  *
  * `qualify` is the identity when the path is root - every checkpoint key for a top-level,
  * non-nested node is completely unchanged by this type's introduction, which is what keeps every
@@ -40,7 +45,7 @@ object Path:
   extension (p: Path)
     /**
      * Descend into a child position, tagging it with `segment` - the parent's own id for
-     * `Loop`/`Verify`, or `"<id>#<index>"` for a `FanOut` branch.
+     * `Loop`/`Verify`, or `"<id>#<index>"` for a `Seq` child or a `FanOut` branch.
      */
     def descend(segment: String): Path = p :+ segment
 

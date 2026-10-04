@@ -99,7 +99,11 @@ object BudgetSpec extends ZIOSpecDefault:
           c <- Ref.make(0)
           node = seq3(spends("a", 30, a), spends("b", 30, b), spends("c", 30, c))
           result <- runWith(ceiling(50), node, store)
-          bCommitted <- store.get(RunId("run"), NodeId("b"), Attempt.first)
+          // b is seq3's inner-Seq right child ("s1#1"), itself s2's left child ("s2#0"), so its
+          // checkpoint key is qualified, not the bare id - look it up by its node id's suffix
+          // rather than hardcoding the exact path shape.
+          committed <- store.list(RunId("run"))
+          bCommitted = committed.find(_.nodeId.value.endsWith("/b"))
           ran <- ZIO.collectAll(List(a.get, b.get, c.get))
         yield assertTrue(
           result == Left(exceeded(60, 50)),
