@@ -39,7 +39,7 @@ final case class LlmRequest(
 final case class LlmResponse(text: String, tokens: TokenCount, stopReason: Option[String])
 
 /**
- * Five cases, split by what a caller can *do* about them. `Retryable` covers rate limits, overload
+ * Six cases, split by what a caller can *do* about them. `Retryable` covers rate limits, overload
  * and transport blips because the response to all three is the same; keeping them apart bought
  * nothing.
  */
@@ -59,6 +59,15 @@ enum LlmError:
    * `Rejected`'s prose, so a caller can still branch on `status` without parsing a message.
    */
   case UnexpectedStatus(status: Int, body: String)
+
+  /**
+   * cairn declined to call the provider: the request's worst-case output cost (`maxTokens` times
+   * the model's output price) exceeds what was left under the run's budget. Nothing was sent and
+   * nothing was billed, and no ceiling was crossed - so neither `Rejected` (the provider said no)
+   * nor `GraphError.BudgetExceeded` (a ceiling was crossed). Structured so a caller can act on it:
+   * lower `maxTokens`, escalate, alert. Output side only; input tokens are not bounded.
+   */
+  case WouldExceedBudget(worst: Money, headroom: Money)
 
 /** What cairn needs from a provider: one method. */
 trait LlmClient:
@@ -98,6 +107,22 @@ final case class Llm(model: Model, maxTokens: Int = 4096, system: Option[String]
   def text[I](id: String)(prompt: I => String): Node.Effect[LlmClient, LlmError, I, String] =
     node(id, prompt, None, Schema.primitive[String])((raw, _) => Right(raw))
 
+  /**
+   * Refuses before any call when the worst-case output cost cannot fit what is left under the run's
+   * budget (`Budget.headroom`, published by `Budget.spending`); a no-op with no budget. Equal is
+   * allowed: a spend landing exactly on the ceiling is not over it. Input tokens are not bounded
+   * (no tokenizer), so this is an output-side bound only. A currency mismatch skips the bound
+   * rather than failing here: the budget's own post-commit check reports it as
+   * `BudgetCurrencyMismatch`, and that behaviour is not changed from this side.
+   */
+  private def withinHeadroom: IO[LlmError, Unit] =
+    val worst = model.cost(TokenCount(0, maxTokens))
+    Budget.headroom.get.flatMap {
+      case Some(room) if worst.compare(room).exists(_ > 0) =>
+        ZIO.fail(LlmError.WouldExceedBudget(worst, room))
+      case _ => ZIO.unit
+    }
+
   private def node[I, A](
       id: String,
       prompt: I => String,
@@ -107,28 +132,29 @@ final case class Llm(model: Model, maxTokens: Int = 4096, system: Option[String]
     Node.Effect(
       NodeId(id),
       input =>
-        ZIO
-          .serviceWithZIO[LlmClient](
-            _.complete(LlmRequest(model, system, prompt(input), maxTokens, schemaJson))
-          )
-          .flatMap { r =>
-            // Unreachable today, not defensive: `Interpreter.effect` hands every body a fresh
-            // empty accumulator and this body reports once, and a first report can never
-            // mismatch. Becomes reachable once a node reports more than once per execution.
-            Cost
-              .report(Spend(Some(model.cost(r.tokens)), Some(r.tokens)))
-              .mapError(m => LlmError.Rejected(s"currency mismatch: ${m.a} vs ${m.b}")) *>
-              ZIO.fromEither(decode(r.text, schema)).mapError {
-                // A truncated tool-call/reply produces the same generic parse
-                // failure as any other malformed output. stop_reason is the
-                // only signal that distinguishes "the model was cut off" from
-                // "the model answered badly" - surface it in the message
-                // rather than making the caller dig through the raw response.
-                case LlmError.Malformed(reason, raw) if r.stopReason.contains("max_tokens") =>
-                  LlmError.Malformed(s"response truncated at max_tokens; $reason", raw)
-                case other => other
-              }
-          },
+        withinHeadroom *>
+          ZIO
+            .serviceWithZIO[LlmClient](
+              _.complete(LlmRequest(model, system, prompt(input), maxTokens, schemaJson))
+            )
+            .flatMap { r =>
+              // Unreachable today, not defensive: `Interpreter.effect` hands every body a fresh
+              // empty accumulator and this body reports once, and a first report can never
+              // mismatch. Becomes reachable once a node reports more than once per execution.
+              Cost
+                .report(Spend(Some(model.cost(r.tokens)), Some(r.tokens)))
+                .mapError(m => LlmError.Rejected(s"currency mismatch: ${m.a} vs ${m.b}")) *>
+                ZIO.fromEither(decode(r.text, schema)).mapError {
+                  // A truncated tool-call/reply produces the same generic parse
+                  // failure as any other malformed output. stop_reason is the
+                  // only signal that distinguishes "the model was cut off" from
+                  // "the model answered badly" - surface it in the message
+                  // rather than making the caller dig through the raw response.
+                  case LlmError.Malformed(reason, raw) if r.stopReason.contains("max_tokens") =>
+                    LlmError.Malformed(s"response truncated at max_tokens; $reason", raw)
+                  case other => other
+                }
+            },
       schema
     )
 

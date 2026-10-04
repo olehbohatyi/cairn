@@ -30,15 +30,32 @@ object Budget:
     ref.locally(Some(budget))(run)
 
   /**
+   * What is left under the ceiling, published for the duration of one `spending` body: `ceiling -
+   * spent`, as read by that body's own pre-check. A snapshot at node start, not a running total -
+   * `FanOut` branches each see the same value at fork time - and set only by `spending`'s
+   * `locally`, which restores it, so it is read-only configuration and invariant #8 holds. `None`
+   * outside a budgeted `spending` body.
+   *
+   * Exists so a body can refuse to start a call whose worst case cannot fit (`Llm.node`, the first
+   * consumer). Because `spending` publishes it, every path that commits spend gets it, an `Effect`
+   * and the shared verdict path (`Loop.accept`, `Verify.judge`) alike: an LLM-backed judge is
+   * bounded by the same mechanism the moment it calls `Llm.node`, with nothing wired per call site.
+   */
+  private[cairn] val headroom: FiberRef[Option[Money]] =
+    Unsafe.unsafely(FiberRef.unsafe.make(Option.empty[Money]))
+
+  /**
    * The one place a budget is enforced, called by every code path that commits new spend: an
    * `Effect`, a `Loop`'s `accept`, a `Verify`'s `judge`. `body` is the cache-miss branch only, so
    * replaying a committed value is never gated - it costs nothing new, and gating it would strand a
    * resumed run that already reached its ceiling.
    *
    *   - Before `body`: refuse to start if spend has already reached the ceiling (`>=`). Exact: it
-   *     uses committed history, no estimate.
+   *     uses committed history, no estimate. Otherwise publish the remaining [[headroom]] to
+   *     `body`.
    *   - After `body` (which commits): fail if spend now exceeds the ceiling (`>`). The node's own
-   *     cost is only known after it has run, so this is a soft bound checked between nodes.
+   *     cost is only known after it has run, so this is a soft bound checked between nodes,
+   *     tightened inside a node only by a body that consults [[headroom]].
    *
    * With no budget set this is `body`, with no store reads.
    */
@@ -48,17 +65,21 @@ object Budget:
     ref.get.flatMap {
       case None => body
       case Some(budget) =>
-        check(store, runId, nodeId, budget, atCeiling = true) *> body <*
-          check(store, runId, nodeId, budget, atCeiling = false)
+        for
+          room <- check(store, runId, nodeId, budget, atCeiling = true)
+          result <- headroom.locally(Some(room))(body)
+          _ <- check(store, runId, nodeId, budget, atCeiling = false)
+        yield result
     }
 
+  /** Fails when over (or, `atCeiling`, at) the ceiling; otherwise returns what is left. */
   private def check(
       store: CheckpointStore,
       runId: RunId,
       nodeId: NodeId,
       budget: Budget,
       atCeiling: Boolean
-  ): IO[GraphError[Nothing], Unit] =
+  ): IO[GraphError[Nothing], Money] =
     for
       spent <- spentSoFar(store, runId, nodeId, budget.ceiling.currency)
       order <- ZIO
@@ -67,7 +88,10 @@ object Budget:
       _ <- ZIO.when(if atCeiling then order >= 0 else order > 0)(
         ZIO.fail(GraphError.BudgetExceeded(spent, budget.ceiling))
       )
-    yield ()
+      room <- ZIO
+        .fromEither(budget.ceiling - spent)
+        .mapError(GraphError.BudgetCurrencyMismatch(nodeId, _))
+    yield room
 
   /**
    * Everything this run has spent, from the store: committed checkpoints plus the attempt records

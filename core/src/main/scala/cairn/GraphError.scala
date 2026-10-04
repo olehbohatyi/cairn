@@ -58,6 +58,11 @@ final case class Money(micros: Long, currency: String):
     if currency == other.currency then Right(Money(micros + other.micros, currency))
     else Left(CurrencyMismatch(currency, other.currency))
 
+  /** Same typed-`Either` precedent as [[+]]; may be negative. The budget headroom uses this. */
+  def -(other: Money): Either[CurrencyMismatch, Money] =
+    if currency == other.currency then Right(Money(micros - other.micros, currency))
+    else Left(CurrencyMismatch(currency, other.currency))
+
   /** Total ordering that reports a currency mismatch as a value; the budget check uses this. */
   def compare(other: Money): Either[CurrencyMismatch, Int] =
     if currency == other.currency then Right(java.lang.Long.compare(micros, other.micros))

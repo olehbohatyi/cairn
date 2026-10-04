@@ -33,7 +33,7 @@ import java.nio.file.{Files, NoSuchFileException, Path, Paths, StandardCopyOptio
  * but does not parse (`LlmError.Malformed`) is a *success* at this layer - the raw text is
  * recorded, and replays as the same parse failure.
  *
- * Failures reuse `LlmError.Rejected`; a sixth `LlmError` case was not added for test tooling.
+ * Failures reuse `LlmError.Rejected`; no `LlmError` case was added for test tooling.
  */
 object RecordingLlmClient:
 
