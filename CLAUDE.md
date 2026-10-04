@@ -183,13 +183,29 @@ not assumed); nothing here sets it that way, and it must stay that way.
 cache-miss branch of every path that commits new spend: an `Effect`, and the
 shared verdict path used by a `Loop`'s `accept` and a `Verify`'s `judge`. The
 replay branch is never gated: it costs nothing new, and gating it would strand
-a resumed run that had already reached its ceiling. Two checks:
+a resumed run that had already reached its ceiling. Two checks, plus a published
+value:
 
 - *Before* the node runs: refuse if spend has already reached the ceiling
   (`>=`). Exact, from committed history, no estimate.
 - *After* it commits: fail if spend now exceeds the ceiling (`>`). The node's
   checkpoint is already committed, so its spend is never lost and a resume with
   a higher ceiling replays it.
+
+The published value rides on the same helper. The pre-check has already
+summed the run's spend, so `Budget.spending` publishes `ceiling - spent` as
+`Budget.headroom` (a `FiberRef`, set with `locally`, so restored) for the
+duration of `body`. It is a snapshot at node start, read-only configuration
+like `Budget.ref`, not aggregation. A body may consult it to refuse a call that
+cannot fit; `Llm.node` does: if `maxTokens * outMicros` exceeds the headroom it
+fails with `LlmError.WouldExceedBudget(worst, headroom)` before calling the
+provider. Equal is allowed, since a spend landing on the ceiling is not over it.
+Because `spending` publishes it, a `Loop.accept` or `Verify.judge` that calls
+`Llm.node` is bounded by the same mechanism with nothing wired per call site.
+`WouldExceedBudget` is a sixth `LlmError` case, not `Rejected` (the provider
+said no) and not `BudgetExceeded` (no ceiling was crossed); it carries `worst`
+and `headroom` so a caller can lower `maxTokens`, escalate or alert. It reaches
+the caller as `NodeFailed(id, WouldExceedBudget(..))`.
 
 **The total** is `CheckpointStore.costs(runId)`: the cost of every checkpoint
 and every attempt record, values never read. Correct after a crash with no
@@ -210,17 +226,30 @@ removed, the post-commit check removed, `>=` weakened to `>`, attempt spend not
 summed, the ceiling never restored, the replay branch of `effect` gated, the
 replay branch of the verdict path gated, the verdict checkpoint dropping its
 cost, a failed verdict's spend not recorded, the verdict compute outside its own
-cost scope, and the post-check also running after a failed body. Not run: a
-budgeted graph end to end against real Postgres. The probe there measured
-timing only.
+cost scope, and the post-check also running after a failed body. The pre-call
+bound has its own `HeadroomSpec` (8 tests), broken eight ways, each caught: the
+refusal removed, `>` weakened to `>=`, spend not subtracted from the ceiling,
+the headroom set but never restored, never published, restored on success only,
+a currency mismatch refusing, and `Money.-` adding. Not run: a budgeted graph end
+to end against real Postgres. The probe there measured timing only.
 
 **Limits, stated so they are not rediscovered:**
 
-- **A soft bound between nodes, not a hard cap during one.** A single node's
-  cost is only known after it runs, so one runaway node can blow through the
-  ceiling before anything can stop it. `LlmRequest.maxTokens` gives a worst-case
-  output bound, so a conservative pre-call check inside `Llm.node` is possible
-  (input tokens are not bounded without a tokenizer); that is later work.
+- **A soft bound between nodes; inside an LLM node, bounded on the output side
+  only.** A single node's cost is only known after it runs, so a node that does
+  not consult `Budget.headroom` can blow through the ceiling before anything
+  can stop it. `Llm.node` does, with `maxTokens * outMicros` as the worst case.
+  Input tokens are not bounded without a tokenizer, so a huge prompt still
+  spends past the check; it is caught after the commit, as before.
+- **The pre-call bound is conservative.** `maxTokens` is usually set well above
+  real output, so it refuses calls that would have fit: 4096 on Opus is a worst
+  case of 307,200 micro-dollars against a typical reply costing far less. Lower
+  `maxTokens` to buy headroom. It is fail-closed by design, not a bug.
+- **A currency mismatch skips the pre-call bound.** The worst case is priced in
+  the model's currency (`"USD"`); against a ceiling in another currency the
+  bound is not applied and the budget's own post-commit check reports
+  `BudgetCurrencyMismatch`, unchanged. Tested (`HeadroomSpec`), including that
+  the call is still made.
 - **`FanOut` overshoots.** Branches spend concurrently and each is checked
   after its own commit, so the overshoot is up to one node per branch in flight.
   For two 30-cent branches under a 50-cent ceiling both run and the run fails
@@ -228,6 +257,9 @@ timing only.
   divergence rate at about 6% (95%). It follows from the ordering: whichever
   branch commits last runs its post-check after both commits, so it always sees
   both spends. Fail-fast `foreachPar` then discards siblings, as it already does.
+  `Budget.headroom` does not help: each branch computes its own headroom at its
+  own pre-check, so two that start before either commits both see the same
+  value and both start.
 - **Spend from a node that crashes before its commit is unrecoverable.** It is
   recorded nowhere; no library can close that.
 - **A node that spends past the ceiling and then fails reports its own failure,
@@ -283,7 +315,10 @@ design). v2's own regression — a dropped `stopReason` on `LlmResponse`, which
 made a `max_tokens` truncation indistinguishable from ordinary malformed
 output — was restored as part of the merge, along with a `status: Int`-
 carrying `UnexpectedStatus` case, now a distinct fifth `LlmError` case rather
-than folded into `Rejected`. v1 is rejected, not deferred.
+than folded into `Rejected`. v1 is rejected, not deferred. A sixth case,
+`WouldExceedBudget`, was added later with the pre-call budget bound (see "What
+wraps the graph at run time"); it is not a provider outcome, so it does not
+reopen the split above.
 
 ## Stack
 
