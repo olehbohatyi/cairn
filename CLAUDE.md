@@ -183,8 +183,8 @@ not assumed); nothing here sets it that way, and it must stay that way.
 cache-miss branch of every path that commits new spend: an `Effect`, and the
 shared verdict path used by a `Loop`'s `accept` and a `Verify`'s `judge`. The
 replay branch is never gated: it costs nothing new, and gating it would strand
-a resumed run that had already reached its ceiling. Two checks, plus a published
-value:
+a resumed run that had already reached its ceiling. Two checks, with a published
+value after them:
 
 - *Before* the node runs: refuse if spend has already reached the ceiling
   (`>=`). Exact, from committed history, no estimate.
@@ -227,11 +227,14 @@ summed, the ceiling never restored, the replay branch of `effect` gated, the
 replay branch of the verdict path gated, the verdict checkpoint dropping its
 cost, a failed verdict's spend not recorded, the verdict compute outside its own
 cost scope, and the post-check also running after a failed body. The pre-call
-bound has its own `HeadroomSpec` (8 tests), broken eight ways, each caught: the
-refusal removed, `>` weakened to `>=`, spend not subtracted from the ceiling,
-the headroom set but never restored, never published, restored on success only,
-a currency mismatch refusing, and `Money.-` adding. Not run: a budgeted graph end
-to end against real Postgres. The probe there measured timing only.
+bound has its own `HeadroomSpec` (9 tests). The first eight were broken eight
+ways, each caught: the refusal removed, `>` weakened to `>=`, spend not
+subtracted from the ceiling, the headroom set but never restored, never
+published, restored on success only, a currency mismatch refusing, and
+`Money.-` adding. The ninth (a `Loop` whose `accept` calls `Llm.node`) was
+checked against one mutation only, the headroom never published. Not run: a
+budgeted graph end to end against real Postgres. The probe there measured
+timing only.
 
 **Limits, stated so they are not rediscovered:**
 
