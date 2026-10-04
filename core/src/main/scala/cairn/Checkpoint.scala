@@ -99,6 +99,15 @@ enum StoreError:
 
   case Backend(message: String)
 
+  /**
+   * The database was written by a different version of cairn's own storage schema, or by a build
+   * that predates the version stamp (`found = None`: tables exist and carry no stamp). Detection
+   * only: nothing is migrated, altered or repaired, and the caller gets this at startup instead of
+   * a driver error on the first commit. `found` is the stored version, `expected` the one this
+   * build writes.
+   */
+  case SchemaMismatch(found: Option[Int], expected: Int)
+
 /**
  * Six methods now, not four - `recordAttempt` and `listAttempts` were added alongside the
  * failed-node-spend fix. The README's "four methods, an afternoon" line was updated to match in the

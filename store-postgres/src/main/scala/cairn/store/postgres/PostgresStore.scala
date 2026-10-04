@@ -4,7 +4,7 @@ import cairn.*
 import com.zaxxer.hikari.{HikariConfig, HikariDataSource}
 import zio.*
 
-import java.sql.{Connection, PreparedStatement, ResultSet, SQLException, Types}
+import java.sql.{Connection, PreparedStatement, ResultSet, SQLException, Statement, Types}
 import java.time.{Instant, OffsetDateTime, ZoneOffset}
 import javax.sql.DataSource
 import scala.util.Using
@@ -208,9 +208,39 @@ final class PostgresStore private (ds: DataSource) extends CheckpointStore:
         // (PostgreSQL docs, pg_locks), so this contends only with another user of the same
         // key in the same database, not with other databases on the server.
         st.execute(s"SELECT pg_advisory_xact_lock($MigrationLockKey)")
-        Ddl.foreach(st.execute)
+        decide(readStamp(st), tablesExist(st)) match
+          case Migration.Mismatch(found) =>
+            // Decided before any DDL runs: a rejected database is left exactly as found.
+            Left(StoreError.SchemaMismatch(found, SchemaVersion))
+          case Migration.Existing =>
+            Ddl.foreach(st.execute)
+            Right(())
+          case Migration.Fresh =>
+            Ddl.foreach(st.execute)
+            st.execute(StampDdl)
+            st.execute(s"INSERT INTO cairn_schema_version (version) VALUES ($SchemaVersion)")
+            Right(())
       }
-    }
+    }.flatMap(ZIO.fromEither(_))
+
+  /** The stamped version, or `None` if there is no stamp table or it holds no row. */
+  private def readStamp(st: Statement): Option[Int] =
+    val exists = Using.resource(
+      st.executeQuery("SELECT to_regclass('cairn_schema_version') IS NOT NULL")
+    )(rs => rs.next() && rs.getBoolean(1))
+    if !exists then None
+    else
+      Using.resource(st.executeQuery("SELECT version FROM cairn_schema_version"))(rs =>
+        if rs.next() then Some(rs.getInt(1)) else None
+      )
+
+  private def tablesExist(st: Statement): Boolean =
+    Using.resource(
+      st.executeQuery(
+        "SELECT to_regclass('cairn_checkpoint') IS NOT NULL " +
+          "OR to_regclass('cairn_attempt') IS NOT NULL"
+      )
+    )(rs => rs.next() && rs.getBoolean(1))
 
 object PostgresStore:
 
@@ -239,6 +269,39 @@ object PostgresStore:
 
   private val UniqueViolation = "23505"
   private val MigrationLockKey = 727274L
+
+  /**
+   * The storage schema this build writes: the two tables below, `cost_micros`, `JSON` values. Bump
+   * it on any change `CREATE TABLE IF NOT EXISTS` cannot apply to a database that already has the
+   * old shape, which is every column change. A bump with no migration step means a database written
+   * by the previous version is rejected at startup; migration is not automatic.
+   */
+  private[postgres] val SchemaVersion = 1
+
+  /** What `migrate` does, given what it found. Pure, so the whole table is testable offline. */
+  private[postgres] enum Migration:
+    /** No stamp and no tables: create everything and stamp it. */
+    case Fresh
+
+    /** Stamped with this build's version: run the idempotent DDL as before. */
+    case Existing
+
+    /** Stamped with another version, or tables with no stamp. Nothing is touched. */
+    case Mismatch(found: Option[Int])
+
+  private[postgres] def decide(stamp: Option[Int], tables: Boolean): Migration =
+    stamp match
+      case Some(v) if v == SchemaVersion => Migration.Existing
+      case Some(v) => Migration.Mismatch(Some(v))
+      case None if tables => Migration.Mismatch(None)
+      case None => Migration.Fresh
+
+  /** One row, enforced: `singleton` can only be `TRUE` and is the primary key. */
+  private val StampDdl =
+    """CREATE TABLE IF NOT EXISTS cairn_schema_version (
+      |  singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton),
+      |  version   INTEGER NOT NULL
+      |)""".stripMargin
 
   private val Ddl = List(
     """CREATE TABLE IF NOT EXISTS cairn_checkpoint (
