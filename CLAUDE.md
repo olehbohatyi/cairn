@@ -539,6 +539,77 @@ Recorded at the code that would change, not just here.
   supplies `runId`... a retried request, a redelivered message and a restarted
   pod must all arrive with the same id" is the only thing steering callers
   away from it.
+- **Storage-schema stamp: BUILT (`store-postgres`).** `cairn_schema_version`
+  holds one row, enforced by a `BOOLEAN PRIMARY KEY CHECK`, with the version
+  this build writes (`PostgresStore.SchemaVersion`, 1). `migrate` reads it under
+  the advisory lock and decides before running any DDL (`PostgresStore.decide`,
+  pure, tested offline): no stamp and no tables creates and stamps; this
+  build's stamp proceeds as before; any other stamp, or tables with no stamp,
+  fails `StoreError.SchemaMismatch(found, expected)`. Detection only: nothing is
+  migrated, altered or repaired, and a rejected database is left as found
+  (asserted: no stamp table, no new table, the old column still there). Bump
+  `SchemaVersion` on any change `CREATE TABLE IF NOT EXISTS` cannot apply to an
+  existing table, which is every column change; the bump comes with a rejection
+  at startup, not a migration. Verified against real Postgres
+  (`PostgresSchemaStampSpec`, 5 tests, one database each; `MigrationDecisionSpec`,
+  4 offline) and by breaking `migrate` six ways, each caught: tables without a
+  stamp adopted, the version not compared, the stamp never written, only one of
+  the two tables counted, DDL run before a rejection, and the stamp table not
+  single-row. That run also caught a bug in the spec itself: the helper that
+  checks a table exists read a boolean with `getString`, which the driver
+  returns as `"t"`/`"f"`, so every "table does not exist" assertion was
+  vacuous until the DDL-before-rejection mutation exposed it. Not covered: a
+  stamp row left behind by a crash (DDL is transactional, so the stamp and the
+  tables appear together or not at all, but that is Postgres's guarantee and is
+  not tested here).
+- **Graph identity under a reused `RunId`: DESIGNED, not built.** Two silent
+  failures, which need different checks. (1) *Structural*: rename, insert or
+  remove a node under a reused `RunId` and nothing fails; the renamed node
+  finds no checkpoint and runs again, which re-bills. `DecodeFailed` cannot
+  catch it, because there is no stored value to decode. (2) *Same id, same
+  output type, different logic*: the `Right(6)` where that graph alone gives
+  `500` (see node id collisions). Closures cannot be fingerprinted, so only a
+  caller-supplied version catches it.
+
+  Design: a per-run binding in a new table `cairn_run` (a new table needs no
+  `ALTER`), written once at `Interpreter.run` entry with `ON CONFLICT DO NOTHING`
+  and then read back and compared. That is a deliberate exception to `commit`'s
+  ban on it: the read-back is what stops a loser believing it won, and dropping
+  it must fail a test. The fingerprint is SHA-256 over a canonical text of node
+  kind, id, position and output schema (`Schema.ast`); the position segments come
+  from the same code as `Path`'s `#0`/`#1`, and the canonical text is stored, so
+  a mismatch can name the differing position. `Loop.max` and `Verify.timeout` are
+  excluded: they do not change what a checkpoint means, and including them would
+  block every in-flight run on a timeout tweak. A `fingerprintVersion` is stored,
+  so a later ADT change (the `Node.Effect` currency field) reads as a format
+  change, not a mismatch. The caller's name and version come from
+  `GraphVersion.within(name, version)(run)`, following the `Budget.within`
+  precedent; not `Graph`, which the README reserves for the builder. A mismatch is
+  `StoreFailed(StoreError.GraphMismatch(...))`. The sanctioned upgrade is
+  `rebind(runId, expectedOld, new)`, compare-and-swap and audited, checkpoints
+  untouched: the caller is vouching for compatibility.
+
+  Decided up front: the structural check is on by default. A stored row with no
+  version, when a version is later supplied, is a mismatch, not a silent skip. A
+  run that has checkpoints and no binding row adopts the current graph; that is a
+  hole, not a feature, and the runs it covers are exactly the ones that predate
+  the binding. Not yet measured: how many existing tests reuse a `RunId` with a
+  different structure and would trip. Count that with a prototype first.
+
+  What the fingerprint cannot see: anything in a closure (`Effect.run`, a prompt,
+  the model, `maxTokens`, `join`, `accept`, `when`, `Judge.check`), a
+  `Schema.transform` (its `ast` equals the underlying schema's), and the output
+  class's name (two classes with the same fields fingerprint the same). The last
+  two are pinned in `SchemaStrictnessSpec`.
+
+  Consequence for `Gate`, recorded now because suspension is built on resume: a
+  suspended run cannot survive any change to a node's output type, not even an
+  added `Option` field. `Schema.fromDynamic` in zio-schema 1.8.7 rejects every
+  record change tried (renamed, retyped, added optional, added required, removed,
+  reordered); only an unchanged shape, or a still-present enum case, decodes.
+  That is library behaviour, not a cairn guarantee, so `SchemaStrictnessSpec`
+  pins the table: an upgrade that relaxes it fails there, and the case against
+  fingerprinting every checkpoint (which rests on it) needs revisiting.
 - **Fan-out failure mode.** `foreachPar` is fail-fast: one branch failing
   interrupts its siblings, discarding LLM calls already paid for and leaving a
   partially checkpointed fan-out. Safe on resume, not free. The alternative is
@@ -605,6 +676,11 @@ Recorded at the code that would change, not just here.
   stop working, not compute wrong numbers, until someone hand-`ALTER`s or
   drops the table - a harder failure than "wrong data," but a louder and
   safer one.
+  Since the schema stamp (its bullet is above), that database is rejected at
+  startup with `StoreError.SchemaMismatch(None, 1)`, tested against the old
+  `cost_cents` shape, and left untouched. The stamp also rejects every
+  database an earlier build created, correct shape included: they have tables
+  and no stamp. Drop them; nothing is deployed.
 
   Not future-proof: exact only because the current four per-token rates
   happen to be whole numbers of micro-dollars. A future model priced at a
