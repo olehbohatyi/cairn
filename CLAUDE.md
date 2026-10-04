@@ -470,13 +470,37 @@ Recorded at the code that would change, not just here.
   `core`). Catches the "silently wrote a 40MB row" failure mode; does not
   implement full blob-storage spillover, which is still real, undone scope if
   256 KB turns out too small for a real workload.
-- **Node id collisions: NARROWED (Week 4), not closed.** `Path` qualifies
-  `FanOut` branches by position and disambiguates nested `Loop`/`Verify`
-  bodies by ancestor id before hitting the store — the two collision shapes
-  named when this gap was first recorded. `Seq`'s `left`/`right` still share
-  one path and are NOT disambiguated: two children of one `Seq` sharing a
-  literal id still collide. A future reader should not assume this is fully
-  solved.
+- **Node id collisions: CLOSED, for one graph.** `Path` qualifies `FanOut`
+  branches and `Seq`'s `left`/`right` both by position (`"<id>#0"`,
+  `"<id>#1"`), and `Loop`/`Verify` bodies by ancestor id, before hitting the
+  store. `Seq` not disambiguating its children was the one gap left open
+  after Week 4; it's fixed the same way `FanOut` was, and `SeqPathSpec`
+  proves it three ways: two `Seq` siblings sharing a literal id no longer
+  collide, a crash between them resumes at the second without replaying the
+  first's checkpoint for the second, and a tree with `Seq`, `FanOut`, `Loop`
+  and `Verify` all nested and every single node sharing one literal id still
+  replays every position independently. The fix was mutation-checked, not
+  just written: reverting `Seq`'s path descent fails the two sibling-specific
+  tests, confirming they depend on it; the nested-tree test does not fail
+  under that same reversion, because every position in that particular tree
+  also sits under a `FanOut`/`Loop`/`Verify` ancestor that qualifies it on
+  its own - so that test proves composition, not that `Seq`'s own fix is
+  load-bearing, and its doc comment says so rather than overclaiming.
+
+  Still not closed, and not enforced: the design assumes one `RunId` per graph
+  invocation, and nothing in `Interpreter` checks that. Two different root
+  graphs run under one `RunId` whose root nodes share a literal id are a
+  caller error the type system does not catch, because `qualify` is the
+  identity at the graph's own root position. Reproduced, not reasoned
+  (in-memory store): the second graph never reaches `commit`, because `effect`
+  calls `get` first and finds the first graph's checkpoint. With the same
+  output type it silently returns the first graph's value (`Right(6)` where
+  that graph alone would have produced `500`); with a different output type it
+  fails typed, `StoreFailed(DecodeFailed(...))`. So the same-type case is
+  silent wrong data, not a loud error. The checkpoint contract's "the caller
+  supplies `runId`... a retried request, a redelivered message and a restarted
+  pod must all arrive with the same id" is the only thing steering callers
+  away from it.
 - **Fan-out failure mode.** `foreachPar` is fail-fast: one branch failing
   interrupts its siblings, discarding LLM calls already paid for and leaving a
   partially checkpointed fan-out. Safe on resume, not free. The alternative is
