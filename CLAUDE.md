@@ -598,7 +598,9 @@ Recorded at the code that would change, not just here.
   fixed here. `Path.walk` places a `Gate`'s inner under the owner's own id, like
   `Loop` and `Verify`; the interpreter does not run a `Gate` yet, and when it does
   it must descend with `path.underOwner`, and `PositionDriftSpec` must get a
-  `Gate` case in the same change, so the two spellings cannot drift.
+  `Gate` case in the same change, so the two spellings cannot drift. The
+  fingerprint writes a `gate` line and places the inner the same way
+  (`FingerprintSpec`, one-node `Gate` literal), so that change touches it too.
 - **Storage-schema stamp: BUILT (`store-postgres`).** `cairn_schema_version`
   holds one row, enforced by a `BOOLEAN PRIMARY KEY CHECK`, with the version
   this build writes (`PostgresStore.SchemaVersion`, now 2: see the verdict-key
@@ -625,7 +627,8 @@ Recorded at the code that would change, not just here.
   stamp row left behind by a crash (DDL is transactional, so the stamp and the
   tables appear together or not at all, but that is Postgres's guarantee and is
   not tested here).
-- **Graph identity under a reused `RunId`: DESIGNED, not built.** Two silent
+- **Graph identity under a reused `RunId`: DESIGNED; the fingerprint is BUILT,
+  not wired.** Two silent
   failures, which need different checks. (1) *Structural*: rename, insert or
   remove a node under a reused `RunId` and nothing fails; the renamed node
   finds no checkpoint and runs again, which re-bills. `DecodeFailed` cannot
@@ -674,11 +677,56 @@ Recorded at the code that would change, not just here.
   and is exact. The count covers the existing tests only, hooks the public
   `Interpreter.run` entry, and does not run the `docs` snippets.
 
+  Built, not wired: `Fingerprint.of(graph)` in `core`, on `Path.walk`, producing
+  the canonical text (format version 1, documented in `Fingerprint.scala`, pinned
+  by two literal examples, a product-schema example with its `\u000a` escape, an
+  escape example with a quote, backslash, tab, newline, NUL and a non-ASCII
+  letter, and a one-node `Gate`), and `Fingerprint.compare(stored, current)`.
+  Nothing stores it or calls it yet; `Interpreter` does not know it exists. No
+  hash is stored: the text is compared exactly. `compare` reads the header and
+  compares versions first, so any other version, older or newer, is
+  `FormatChanged` whatever its lines look like (a version 2 that added a field
+  to node lines must not read as unreadable; tested, and the check moved after
+  the line parse fails that test). Text that is not a fingerprint, or has a
+  duplicate position, is `Unreadable`. Differences are `Missing`, `Extra` and
+  `Changed(position, field, was, now)` at the level of positions, positions
+  shown as the segment array as written; a changed kind is reported on `kind`
+  only, since the schema difference is its consequence; `was` and `now` are the
+  raw field text and the schema is never parsed. At most `MaxShown` (10) are
+  shown and the rest counted. `Missing` and `Changed` come in the stored text's
+  order and then `Extra`, so a rename of many nodes can fill the cap before any
+  `Extra` shows. Verified by `FingerprintSpec` (20 tests), `FingerprintSchemaSpec`
+  (2) and by breaking `Fingerprint` seventeen ways, each caught (the comparison
+  ones re-run after `compare` was restructured): the schema, the
+  position or the order of lines dropped or changed, an escape changed or
+  uppercased, `Loop.max` included, the cap and the hidden count off by one, a
+  kind change, a missing node, the version check, the version check moved after
+  the line parse, kind and schema precedence, duplicate detection, the `Gate`
+  label, NUL left unescaped, and `Extra` listed first. Positions are distinct by
+  construction (one node per slot) and a test asserts it over a tree where every
+  node is named `x`.
+
+  The `ast` renderings the text embeds are pinned in `SchemaStrictnessSpec`, one
+  literal each, every literal checked live by altering it once: product, enum of
+  case objects (with blank lines and a trailing newline), enum with data,
+  `Option`, `List`, `Map`, `Either`, tuple, a recursive type, and a record
+  mixing them. They are not a regular tree format (`Option[Int]` is `?int` but an
+  `Option` of a product is `product?`; in a record, list and map fields carry
+  no `|--` prefix and either and tuple fields do), so they are compared as opaque
+  text and never parsed. A change to any of them means `Fingerprint.Version` must
+  be bumped, and a stored text of an older version is a `FormatChanged`
+  rejection that needs an explicit `rebind`, never a silent adoption.
+
   What the fingerprint cannot see: anything in a closure (`Effect.run`, a prompt,
   the model, `maxTokens`, `join`, `accept`, `when`, `Judge.check`), a
-  `Schema.transform` (its `ast` equals the underlying schema's), and the output
-  class's name (two classes with the same fields fingerprint the same). The last
-  two are pinned in `SchemaStrictnessSpec`.
+  `Schema.transform` (its `ast` equals the underlying schema's), the output
+  class's name (two classes with the same fields fingerprint the same), and a
+  nested `Option` (`Option[Option[Int]]` renders as `?int`, identical to
+  `Option[Int]`). All four are pinned in `SchemaStrictnessSpec`. For the nested
+  `Option` the decoder is a partial backstop, measured: a committed `Some(3)`
+  does not decode through `Option[Option[Int]]`, so `DecodeFailed` catches the
+  change for that value, but a committed `None` decodes, so for it neither check
+  notices.
 
   Consequence for `Gate`, recorded now because suspension is built on resume: a
   suspended run cannot survive any change to a node's output type, not even an
