@@ -539,10 +539,71 @@ Recorded at the code that would change, not just here.
   supplies `runId`... a retried request, a redelivered message and a restarted
   pod must all arrive with the same id" is the only thing steering callers
   away from it.
+- **Verdict keys collided with node keys: FIXED.** Invariant #5 ("no path to
+  success bypasses a `Verify`") was false for any graph whose `Verify` inner was
+  an `Effect` named `judge`, and `Loop`'s accept had the same hole for a body
+  named `accept`. A verdict was stored at `<id>/judge` or `<id>/accept`, and
+  `Path.qualify` gave the inner or body node that same string. The inner ran
+  first and committed; the verdict path then read that row back as the verdict.
+  A `Boolean` inner was silently taken as the judge's answer, so a judge that
+  would have said no never ran; any other output type failed
+  `StoreFailed(DecodeFailed)` on a correct graph. No slash in any id was needed.
+  By the history: accept's verdict key predates `Path` (`15ffdba`, 2026-09-17),
+  when a body's key was its bare id and nothing collided; the judge verdict and
+  `Path` qualification landed together in `64f854d` (2026-09-19), which opened
+  the hole for both. Nothing was deployed. Found by reading the code, then
+  reproduced before any fix: the first three tests of `KeyCollisionSpec` (a
+  fourth, for a `~judge` inner, came with the fix) failed against the old code
+  (`Right(true)` with the judge called 0 times; `DecodeFailed` at `v/judge`; a
+  `Loop` returning `Right(true)` with accept called 0 times).
+
+  A store key is now the encoding of a segment list (`Path`, "Key encoding"):
+  in each segment a backslash, `/` and `~` are escaped with a backslash, and the
+  segments are joined with `/`. A verdict key is its owner's segment list plus a
+  marker segment, `~accept` or `~judge`, whose `~` is the only unescaped tilde the
+  encoding produces, so a verdict cannot be spelled as a path plus an id. Plain
+  ids keep their spelling; verdict keys moved from `l/accept` to `l/~accept`.
+  `#` needs no escaping, since positions differ at a `Seq` or `FanOut` node.
+  `SchemaVersion` is 2 because rows keyed the old way would stop matching and
+  silently re-execute, which re-bills an LLM-backed node or judge. A database
+  stamped 1 is rejected whole, rows included, and left as found (tested with a
+  verdict row spelled the old way). The stamp cannot tell which rows would still
+  match: ordinary ids with no backslash, `/` or `~` keep their keys, while verdict
+  rows and escaped ids do not. So it rejects all of them, and it is the only
+  protection; nothing migrates the old rows.
+
+  Injectivity is proved by enumeration (`PathEncodingSpec`): every segment list
+  of length 1 to 3 over twelve atoms, ordinary and as each verdict kind, 1884
+  lists and 5652 keys, pairwise distinct. The atoms include the markers' own
+  spellings, which the first version left out; with them missing the spec
+  passed while `~` was unescaped, found by mutation. `PositionDriftSpec` checks
+  that `Path.walk` and the interpreter agree: the keys a real run commits equal
+  the keys `Path.walk` implies, through the same encoder. Broken ten ways, plus
+  one variant, each caught: `/` unescaped, `~` unescaped, backslash unescaped,
+  the marker spelled without `~` (this one also fails the reproduction tests),
+  the interpreter's judge site back on the old spelling (the drift spec only: the
+  new encoder escapes that `/`, so it no longer collides; the variant, that
+  spelling with `/` also left unescaped, fails the reproduction tests too),
+  `walk` placing `Seq`'s right child like its left, a `FanOut` branch index off
+  by one in `walk` and in the interpreter separately, and `walk`'s order changed
+  to post-order or right-before-left (the literal order test; the drift spec
+  compares sets and does not see order).
+
+  Limits. Injectivity is a property of the interpreter's encoder only: a key
+  built by hand, such as a test calling `NodeId("x")` on a store, can still
+  collide with one. Attempt rows for a failed `Effect` carry the plain id, not
+  the qualified key, while a failed verdict's row carries the derived key, so two
+  failed Effects at different positions with the same id are indistinguishable
+  in the audit trail; the budget is unaffected, since it sums everything. Not
+  fixed here. `Path.walk` places a `Gate`'s inner under the owner's own id, like
+  `Loop` and `Verify`; the interpreter does not run a `Gate` yet, and when it does
+  it must descend with `path.underOwner`, and `PositionDriftSpec` must get a
+  `Gate` case in the same change, so the two spellings cannot drift.
 - **Storage-schema stamp: BUILT (`store-postgres`).** `cairn_schema_version`
   holds one row, enforced by a `BOOLEAN PRIMARY KEY CHECK`, with the version
-  this build writes (`PostgresStore.SchemaVersion`, 1). `migrate` reads it under
-  the advisory lock and decides before running any DDL (`PostgresStore.decide`,
+  this build writes (`PostgresStore.SchemaVersion`, now 2: see the verdict-key
+  bullet). `migrate` reads it under the advisory lock and decides before
+  running any DDL (`PostgresStore.decide`,
   pure, tested offline): no stamp and no tables creates and stamps; this
   build's stamp proceeds as before; any other stamp, or tables with no stamp,
   fails `StoreError.SchemaMismatch(found, expected)`. Detection only: nothing is
@@ -551,11 +612,13 @@ Recorded at the code that would change, not just here.
   `SchemaVersion` on any change `CREATE TABLE IF NOT EXISTS` cannot apply to an
   existing table, which is every column change; the bump comes with a rejection
   at startup, not a migration. Verified against real Postgres
-  (`PostgresSchemaStampSpec`, 5 tests, one database each; `MigrationDecisionSpec`,
-  4 offline) and by breaking `migrate` six ways, each caught: tables without a
+  (`PostgresSchemaStampSpec`, 6 tests, one database each; `MigrationDecisionSpec`,
+  4 offline) and by breaking `migrate` seven ways, each caught: tables without a
   stamp adopted, the version not compared, the stamp never written, only one of
-  the two tables counted, DDL run before a rejection, and the stamp table not
-  single-row. That run also caught a bug in the spec itself: the helper that
+  the two tables counted, DDL run before a rejection, the stamp table not
+  single-row, and `decide` accepting the previous version (added with the test
+  that pins a database stamped one version back, rows included). The first six
+  runs also caught a bug in the spec itself: the helper that
   checks a table exists read a boolean with `getString`, which the driver
   returns as `"t"`/`"f"`, so every "table does not exist" assertion was
   vacuous until the DDL-before-rejection mutation exposed it. Not covered: a
@@ -587,7 +650,9 @@ Recorded at the code that would change, not just here.
   precedent; not `Graph`, which the README reserves for the builder. A mismatch is
   `StoreFailed(StoreError.GraphMismatch(...))`. The sanctioned upgrade is
   `rebind(runId, expectedOld, new)`, compare-and-swap and audited, checkpoints
-  untouched: the caller is vouching for compatibility.
+  untouched: the caller is vouching for compatibility. The fingerprint function
+  lives in `core`, built on `Path.walk`, which stays `private[cairn]`; the stores
+  receive the canonical text and never the graph.
 
   Decided up front: the structural check is on by default. A stored row with no
   version, when a version is later supplied, is a mismatch, not a silent skip. A
@@ -606,9 +671,8 @@ Recorded at the code that would change, not just here.
   trips) the figures are an upper bound: groups there are keyed by (JVM, `RunId`),
   and every `store-postgres` spec in a JVM has its own container, so runs from two
   specs can merge into one group. The in-memory side keys on the store instance
-  and is exact. The count covers the
-  existing tests only, hooks the public `Interpreter.run` entry, and does not run
-  the `docs` snippets.
+  and is exact. The count covers the existing tests only, hooks the public
+  `Interpreter.run` entry, and does not run the `docs` snippets.
 
   What the fingerprint cannot see: anything in a closure (`Effect.run`, a prompt,
   the model, `maxTokens`, `join`, `accept`, `when`, `Judge.check`), a
@@ -691,7 +755,7 @@ Recorded at the code that would change, not just here.
   drops the table - a harder failure than "wrong data," but a louder and
   safer one.
   Since the schema stamp (its bullet is above), that database is rejected at
-  startup with `StoreError.SchemaMismatch(None, 1)`, tested against the old
+  startup with `StoreError.SchemaMismatch(None, 2)`, tested against the old
   `cost_cents` shape, and left untouched. The stamp also rejects every
   database an earlier build created, correct shape included: they have tables
   and no stamp. Drop them; nothing is deployed.
@@ -783,7 +847,7 @@ Recorded at the code that would change, not just here.
   unstated.
 - **`Verify`'s judge verdict is not checkpointed: FIXED (Week 4).**
   `Interpreter.checkedJudge` checkpoints the verdict under a path-qualified
-  derived id (`"<verifyId>/judge"`), mirroring `checkedAccept` exactly. A
+  derived id (`"<verifyId>/~judge"`), mirroring `checkedAccept` exactly. A
   crash after a `Verify` node has already passed now replays the verdict on
   resume instead of re-invoking the judge from scratch — verified by the
   updated replay test in `ReplaySpec` (previously asserted `judgeRuns == 2`,
