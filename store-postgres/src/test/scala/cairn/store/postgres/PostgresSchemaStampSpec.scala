@@ -67,7 +67,7 @@ object PostgresSchemaStampSpec extends ZIOSpecDefault:
         first <- open(c, "stamp_fresh")
         stamp <- scalar(c, "stamp_fresh", "SELECT version FROM cairn_schema_version")
         second <- open(c, "stamp_fresh")
-      yield assertTrue(first.isRight, stamp.contains("1"), second.isRight)
+      yield assertTrue(first.isRight, stamp.contains("2"), second.isRight)
     },
     test("the old cost_cents shape is rejected at startup and left as found") {
       for
@@ -84,7 +84,7 @@ object PostgresSchemaStampSpec extends ZIOSpecDefault:
             "WHERE table_name = 'cairn_checkpoint' AND column_name LIKE 'cost_%'"
         )
       yield assertTrue(
-        result.left.exists(_ == StoreError.SchemaMismatch(None, 1)),
+        result.left.exists(_ == StoreError.SchemaMismatch(None, 2)),
         // detection only: no stamp written, no table created, the old column still there
         !stampTable,
         !attemptTable,
@@ -99,7 +99,7 @@ object PostgresSchemaStampSpec extends ZIOSpecDefault:
         result <- open(c, "stamp_attempt_only")
         checkpointTable <- exists(c, "stamp_attempt_only", "cairn_checkpoint")
       yield assertTrue(
-        result.left.exists(_ == StoreError.SchemaMismatch(None, 1)),
+        result.left.exists(_ == StoreError.SchemaMismatch(None, 2)),
         !checkpointTable
       )
     },
@@ -123,6 +123,37 @@ object PostgresSchemaStampSpec extends ZIOSpecDefault:
           )
         ),
         stamp.contains((PostgresStore.SchemaVersion + 1).toString)
+      )
+    },
+    // What a database written by the previous build looks like: stamped one version back, holding a
+    // verdict row spelled the old way. The stamp is the only protection, since a resumed run under
+    // the new spelling would not find that row and would run the node again.
+    test(
+      "a database stamped by the previous version, rows and all, is rejected and left as found"
+    ) {
+      val previous = PostgresStore.SchemaVersion - 1
+      for
+        c <- ZIO.service[PostgreSQLContainer]
+        _ <- freshDb(c, "stamp_previous")
+        _ <- open(c, "stamp_previous")
+        _ <- exec(
+          c,
+          "stamp_previous",
+          "INSERT INTO cairn_checkpoint (run_id, node_id, attempt, value, committed_at) " +
+            "VALUES ('r', 'v/judge', 0, '{}', now())"
+        )
+        _ <- exec(c, "stamp_previous", s"UPDATE cairn_schema_version SET version = $previous")
+        result <- open(c, "stamp_previous")
+        stamp <- scalar(c, "stamp_previous", "SELECT version FROM cairn_schema_version")
+        rows <- scalar(c, "stamp_previous", "SELECT count(*) FROM cairn_checkpoint")
+        key <- scalar(c, "stamp_previous", "SELECT node_id FROM cairn_checkpoint")
+      yield assertTrue(
+        result.left.exists(
+          _ == StoreError.SchemaMismatch(Some(previous), PostgresStore.SchemaVersion)
+        ),
+        stamp.contains(previous.toString),
+        rows.contains("1"),
+        key.contains("v/judge")
       )
     },
     test("the stamp table holds at most one row") {

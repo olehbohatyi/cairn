@@ -69,7 +69,7 @@ object Node:
    * every other node - `Loop` is simply the only case that advances it, incrementing by one per
    * rejection and leaving it untouched on every other path. See `Interpreter.iterate`.
    *
-   * `accept`'s verdict is checkpointed under a path-qualified derived id (`"<loopId>/accept"`),
+   * `accept`'s verdict is checkpointed under a path-qualified derived id (`"<loopId>/~accept"`),
    * same `attempt`, honoring the commitment in `Ids.scala`'s `Attempt` doc comment - a resumed loop
    * does not re-run an expensive validation any more than it re-runs `body`.
    *
@@ -102,7 +102,7 @@ object Node:
    * what does and does not fail closed (a dying judge, a judge with no timeout set).
    *
    * FIXED (was OPEN): the judge's verdict is now checkpointed under a path-qualified derived id
-   * (`"<verifyId>/judge"`), mirroring `Loop.accept` exactly - `Interpreter.checkedJudge`. A crash
+   * (`"<verifyId>/~judge"`), mirroring `Loop.accept` exactly - `Interpreter.checkedJudge`. A crash
    * after this node has already passed now replays the verdict on resume instead of re-invoking the
    * judge from scratch. See the updated replay test in `store-memory`.
    *

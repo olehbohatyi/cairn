@@ -251,7 +251,7 @@ object Interpreter:
             case Some(v) => ZIO.succeed(v)
             case None => ZIO.fail(GraphError.JudgeTimedOut(n.id, d))
           }
-    checkedVerdict(n.id, path.qualify(NodeId(s"${n.id.value}/judge")), runId, attempt, judged)
+    checkedVerdict(n.id, path.verdictKey(n.id, Path.Verdict.Judge), runId, attempt, judged)
 
   /**
    * The shared cache-miss path for a checkpointed verdict (a `Loop`'s `accept`, a `Verify`'s
@@ -350,7 +350,7 @@ object Interpreter:
   ): ZIO[R & CheckpointStore, GraphError[E], Boolean] =
     checkedVerdict(
       n.id,
-      path.qualify(NodeId(s"${n.id.value}/accept")),
+      path.verdictKey(n.id, Path.Verdict.Accept),
       runId,
       attempt,
       n.accept(output).mapError(GraphError.NodeFailed(n.id, _))

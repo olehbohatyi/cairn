@@ -197,7 +197,7 @@ object BudgetSpec extends ZIOSpecDefault:
           accept = (_: Int) => pay(60).as(true)
           node = Node.Loop(NodeId("loop"), body, accept, max = 3)
           result <- runWith(ceiling(50), node, store)
-          verdict <- store.get(RunId("run"), NodeId("loop/accept"), Attempt.first)
+          verdict <- store.get(RunId("run"), NodeId("loop/~accept"), Attempt.first)
         yield assertTrue(
           result == Left(exceeded(60, 50)),
           verdict.flatMap(_.cost) == Some(Money(60, "USD"))
@@ -211,7 +211,7 @@ object BudgetSpec extends ZIOSpecDefault:
             def check(output: Int): UIO[Boolean] = pay(60).as(true)
           node = Node.Verify(NodeId("audit"), inner, judge)
           result <- runWith(ceiling(50), node, store)
-          verdict <- store.get(RunId("run"), NodeId("audit/judge"), Attempt.first)
+          verdict <- store.get(RunId("run"), NodeId("audit/~judge"), Attempt.first)
         yield assertTrue(
           result == Left(exceeded(60, 50)),
           verdict.flatMap(_.cost) == Some(Money(60, "USD"))
@@ -314,7 +314,7 @@ object BudgetSpec extends ZIOSpecDefault:
         yield assertTrue(
           result == Left(GraphError.NodeFailed(NodeId("loop"), "judge down")),
           attempts.map(a => (a.nodeId, a.cost)) == Chunk(
-            (NodeId("loop/accept"), Some(Money(60, "USD")))
+            (NodeId("loop/~accept"), Some(Money(60, "USD")))
           )
         )
       }

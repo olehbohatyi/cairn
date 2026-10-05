@@ -273,10 +273,16 @@ object PostgresStore:
   /**
    * The storage schema this build writes: the two tables below, `cost_micros`, `JSON` values. Bump
    * it on any change `CREATE TABLE IF NOT EXISTS` cannot apply to a database that already has the
-   * old shape, which is every column change. A bump with no migration step means a database written
-   * by the previous version is rejected at startup; migration is not automatic.
+   * old shape, which is every column change, and on any change to how a node's `node_id` key is
+   * spelled. A bump with no migration step means a database written by the previous version is
+   * rejected at startup; migration is not automatic.
+   *
+   * 2: `Path`'s injective key encoding. The tables are unchanged, but a verdict key moved from
+   * `<id>/judge` to `<id>/~judge` (and `accept`), and ids containing a backslash, `/` or `~` are
+   * escaped, so rows written under 1 would no longer match the keys a resumed run computes and
+   * would silently re-execute, re-billing any LLM-backed node or judge.
    */
-  private[postgres] val SchemaVersion = 1
+  private[postgres] val SchemaVersion = 2
 
   /** What `migrate` does, given what it found. Pure, so the whole table is testable offline. */
   private[postgres] enum Migration:
