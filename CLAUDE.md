@@ -723,10 +723,12 @@ Recorded at the code that would change, not just here.
   class's name (two classes with the same fields fingerprint the same), and a
   nested `Option` (`Option[Option[Int]]` renders as `?int`, identical to
   `Option[Int]`). All four are pinned in `SchemaStrictnessSpec`. For the nested
-  `Option` the decoder is a partial backstop, measured: a committed `Some(3)`
-  does not decode through `Option[Option[Int]]`, so `DecodeFailed` catches the
-  change for that value, but a committed `None` decodes, so for it neither check
-  notices.
+  `Option` the decoder is a partial backstop, and only on replay: the
+  interpreter decodes a committed value with the node's current schema when it
+  replays it, so a node that never committed never meets the decoder. Measured:
+  a committed `Some(3)` does not decode through `Option[Option[Int]]`, so replay
+  fails with `DecodeFailed` for that value, but a committed `None` decodes, so
+  for it neither check notices.
 
   Consequence for `Gate`, recorded now because suspension is built on resume: a
   suspended run cannot survive any change to a node's output type, not even an
