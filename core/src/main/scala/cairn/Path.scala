@@ -43,11 +43,18 @@ object Path:
   val root: Path = Chunk.empty
 
   extension (p: Path)
+    private def descend(segment: String): Path = p :+ segment
+
     /**
-     * Descend into a child position, tagging it with `segment` - the parent's own id for
-     * `Loop`/`Verify`, or `"<id>#<index>"` for a `Seq` child or a `FanOut` branch.
+     * The child positions: the one place each segment's spelling is decided, so the interpreter and
+     * anything else that walks a graph's positions cannot drift apart. `Seq` and `FanOut` children
+     * are tagged `"<id>#<index>"`; a `Loop` body, `Verify` inner or `Gate` inner, which have one
+     * child position each, are tagged with the owner's own id.
      */
-    def descend(segment: String): Path = p :+ segment
+    def seqLeft(owner: NodeId): Path = descend(s"${owner.value}#0")
+    def seqRight(owner: NodeId): Path = descend(s"${owner.value}#1")
+    def fanOutBranch(owner: NodeId, index: Int): Path = descend(s"${owner.value}#$index")
+    def underOwner(owner: NodeId): Path = descend(owner.value)
 
     def qualify(id: NodeId): NodeId =
       if p.isEmpty then id else NodeId((p :+ id.value).mkString("/"))

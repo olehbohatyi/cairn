@@ -75,7 +75,7 @@ object Interpreter:
   ): ZIO[R & CheckpointStore, GraphError[E], O] =
     ZIO
       .foreachPar(Chunk.fromIterable(n.branches).zipWithIndex) { case (branch, i) =>
-        run(branch, input, runId, attempt, path.descend(s"${n.id.value}#$i"))
+        run(branch, input, runId, attempt, path.fanOutBranch(n.id, i))
       }
       .map(results => n.join(results))
 
@@ -93,8 +93,8 @@ object Interpreter:
       attempt: Attempt,
       path: Path
   ): ZIO[R & CheckpointStore, GraphError[E], O] =
-    run(n.left, input, runId, attempt, path.descend(s"${n.id.value}#0")).flatMap(mid =>
-      run(n.right, mid, runId, attempt, path.descend(s"${n.id.value}#1"))
+    run(n.left, input, runId, attempt, path.seqLeft(n.id)).flatMap(mid =>
+      run(n.right, mid, runId, attempt, path.seqRight(n.id))
     )
 
   private def effect[R, E, I, O](
@@ -215,7 +215,7 @@ object Interpreter:
       path: Path
   ): ZIO[R & CheckpointStore, GraphError[E], O] =
     for
-      output <- run(n.inner, input, runId, attempt, path.descend(n.id.value))
+      output <- run(n.inner, input, runId, attempt, path.underOwner(n.id))
       verdict <- checkedJudge(n, output, runId, attempt, path)
       result <-
         if verdict then ZIO.succeed(output)
@@ -325,7 +325,7 @@ object Interpreter:
       path: Path
   ): ZIO[R & CheckpointStore, GraphError[E], O] =
     for
-      output <- run(n.body, (input, feedback), runId, attempt, path.descend(n.id.value))
+      output <- run(n.body, (input, feedback), runId, attempt, path.underOwner(n.id))
       verdict <- checkedAccept(n, output, runId, attempt, path)
       result <-
         if verdict then ZIO.succeed(output)
