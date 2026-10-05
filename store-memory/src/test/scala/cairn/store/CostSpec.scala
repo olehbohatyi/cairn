@@ -72,12 +72,60 @@ object CostSpec extends ZIOSpecDefault:
         summon[Schema[Int]]
       )
       val runId = RunId("leak")
+      val quietRunId = RunId("leak-quiet")
       for
         store <- InMemoryStore.make
         env = ZEnvironment(store)
         _ <- Interpreter.run(expensive, 1, runId).provideEnvironment(env).either
-        _ <- Interpreter.run(quiet, 1, runId).provideEnvironment(env)
-        committed <- store.get(runId, NodeId("quiet"), Attempt.first)
+        _ <- Interpreter.run(quiet, 1, quietRunId).provideEnvironment(env)
+        committed <- store.get(quietRunId, NodeId("quiet"), Attempt.first)
       yield assertTrue(committed.exists(c => c.cost.isEmpty && c.tokens.isEmpty))
+    },
+    // The run-level counterpart of the test above, and guard-compatible: one graph, one RunId, the
+    // second run is a resume. The failed first execution leaves an attempt record carrying spend;
+    // neither checkpoint of the resumed run may inherit it, from the fiber or from the store.
+    //
+    // Assumes no GraphVersion: both runs are unversioned, and the graph is identical across them,
+    // so the structural check passes and `rebind` is never reached. Once versions are enforced both
+    // runs must supply the same version, or none: a stored row with no version meets a later-supplied
+    // one as a mismatch (CLAUDE.md, Open decisions, graph identity under a reused `RunId`).
+    test(
+      "a resumed run's failed first attempt does not leak its spend into the run's checkpoints"
+    ) {
+      val runId = RunId("leak-resume")
+      for
+        failing <- Ref.make(true)
+        flaky = Node.Effect[Any, String, Int, Int](
+          NodeId("flaky"),
+          i =>
+            failing.get.flatMap { f =>
+              if f then
+                Cost
+                  .report(Spend(Some(Money(99, "USD")), Some(TokenCount(50, 50))))
+                  .orDieWith(m => new AssertionError(m.toString)) *> ZIO.fail("boom")
+              else ZIO.succeed(i)
+            },
+          summon[Schema[Int]]
+        )
+        quiet = Node.Effect[Any, String, Int, Int](
+          NodeId("quiet"),
+          i => ZIO.succeed(i),
+          summon[Schema[Int]]
+        )
+        graph = Node.Seq(NodeId("s"), flaky, quiet)
+        store <- InMemoryStore.make
+        env = ZEnvironment(store)
+        first <- Interpreter.run(graph, 1, runId).provideEnvironment(env).either
+        _ <- failing.set(false)
+        second <- Interpreter.run(graph, 1, runId).provideEnvironment(env).either
+        checkpoints <- store.list(runId)
+        attempts <- store.listAttempts(runId)
+      yield assertTrue(
+        first.isLeft,
+        second.isRight,
+        checkpoints.size == 2,
+        checkpoints.forall(c => c.cost.isEmpty && c.tokens.isEmpty),
+        attempts.flatMap(_.cost) == Chunk(Money(99, "USD"))
+      )
     }
   )
