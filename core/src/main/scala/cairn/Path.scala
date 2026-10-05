@@ -106,6 +106,9 @@ object Path:
     go(graph, root)
 
   extension (p: Path)
+    /** The ancestor ids and positional tags, unescaped: what `Fingerprint` writes as a position. */
+    private[cairn] def segments: Chunk[String] = p
+
     private def descend(segment: String): Path = p :+ segment
 
     /**
