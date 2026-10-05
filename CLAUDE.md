@@ -593,8 +593,22 @@ Recorded at the code that would change, not just here.
   version, when a version is later supplied, is a mismatch, not a silent skip. A
   run that has checkpoints and no binding row adopts the current graph; that is a
   hole, not a feature, and the runs it covers are exactly the ones that predate
-  the binding. Not yet measured: how many existing tests reuse a `RunId` with a
-  different structure and would trip. Count that with a prototype first.
+  the binding.
+
+  Measured with a throwaway hook in `Interpreter.run`, not committed: 163 runs
+  across the suite formed 119 (store, `RunId`) groups, 33 of them reused, 31 with
+  identical structure (the replay and crash-resume pattern the guard must allow).
+  Two tripped the rule "node ids or positions differ": `CostSpec`'s "leak" test
+  (real: two different graphs under one `RunId`; since fixed, see its commit) and
+  `InterpreterSpec` against the shared, stateless `CheckpointStore.none` (an
+  artifact: a binding there is a no-op). Adding node kind and each output schema
+  gave the same two. On the Postgres side (5 of the 33 groups, none of the 2
+  trips) the figures are an upper bound: groups there are keyed by (JVM, `RunId`),
+  and every `store-postgres` spec in a JVM has its own container, so runs from two
+  specs can merge into one group. The in-memory side keys on the store instance
+  and is exact. The count covers the
+  existing tests only, hooks the public `Interpreter.run` entry, and does not run
+  the `docs` snippets.
 
   What the fingerprint cannot see: anything in a closure (`Effect.run`, a prompt,
   the model, `maxTokens`, `join`, `accept`, `when`, `Judge.check`), a
