@@ -109,9 +109,27 @@ enum StoreError:
   case SchemaMismatch(found: Option[Int], expected: Int)
 
 /**
- * Six methods now, not four - `recordAttempt` and `listAttempts` were added alongside the
- * failed-node-spend fix. The README's "four methods, an afternoon" line was updated to match in the
- * same change, per CLAUDE.md's own stated policy against letting documentation drift.
+ * What binding a run to a graph found, decided in one atomic step by the store.
+ */
+enum Binding:
+  /** The run had no binding and no checkpoint or attempt record: it is now bound to the offer. */
+  case Fresh
+
+  /** The run was already bound. `fingerprint` is the text bound by whoever bound it first. */
+  case Existing(fingerprint: String)
+
+  /**
+   * The run has checkpoints or attempt records but no binding, so there is nothing to compare the
+   * graph with. Nothing was written: adopting the current graph would make the guard skippable for
+   * any run whose binding was lost.
+   */
+  case Orphaned
+
+/**
+ * Nine methods now, not four - `recordAttempt` and `listAttempts` came with the failed-node-spend
+ * fix, `costs` with the budget, and `bindRun` and `runBinding` with the graph guard. The README's
+ * "four methods, an afternoon" line is kept in step, per CLAUDE.md's own policy against letting
+ * documentation drift.
  */
 trait CheckpointStore:
   def get(runId: RunId, nodeId: NodeId, attempt: Attempt): IO[StoreError, Option[Checkpoint]]
@@ -124,7 +142,27 @@ trait CheckpointStore:
 
   def list(runId: RunId): IO[StoreError, Chunk[Checkpoint]]
 
+  /**
+   * Removes everything stored for the run: checkpoints, attempt records and its binding, as one
+   * atomic step. A `bindRun` racing a `delete` is either wholly before it or wholly after it.
+   */
   def delete(runId: RunId): IO[StoreError, Unit]
+
+  /**
+   * Binds `runId` to `fingerprint` (a [[Fingerprint]] text) unless it is already bound, and reports
+   * what it found: [[Binding.Fresh]] if the run was empty and is now bound to `fingerprint`,
+   * [[Binding.Existing]] with the text that was bound first (never overwritten, whatever
+   * `fingerprint` says), or [[Binding.Orphaned]] if the run has checkpoints or attempt records but
+   * no binding, in which case nothing is written. One atomic step: of several concurrent binds of a
+   * fresh run exactly one sees `Fresh`, and the rest see its text.
+   */
+  def bindRun(runId: RunId, fingerprint: String): IO[StoreError, Binding]
+
+  /**
+   * The text `runId` is bound to, if any. For tooling and tests: `Interpreter` never calls it, so
+   * it cannot become a way around [[bindRun]]'s single atomic decision.
+   */
+  def runBinding(runId: RunId): IO[StoreError, Option[String]]
 
   /**
    * Records what one execution attempt cost, independent of whether it succeeded. See
@@ -156,6 +194,11 @@ object CheckpointStore:
     def commit(checkpoint: Checkpoint): IO[StoreError, Unit] = ZIO.unit
     def list(runId: RunId): IO[StoreError, Chunk[Checkpoint]] = ZIO.succeed(Chunk.empty)
     def delete(runId: RunId): IO[StoreError, Unit] = ZIO.unit
+    // Remembers nothing, so every run is fresh and the graph guard is a no-op against this store.
+    // `InterpreterSpec` relies on that.
+    def bindRun(runId: RunId, fingerprint: String): IO[StoreError, Binding] =
+      ZIO.succeed(Binding.Fresh)
+    def runBinding(runId: RunId): IO[StoreError, Option[String]] = ZIO.none
     def recordAttempt(record: AttemptRecord): IO[StoreError, Unit] = ZIO.unit
     def listAttempts(runId: RunId): IO[StoreError, Chunk[AttemptRecord]] =
       ZIO.succeed(Chunk.empty)

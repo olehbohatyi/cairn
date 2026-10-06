@@ -21,8 +21,11 @@ object PostgresTestSupport:
       )(c => ZIO.attemptBlocking(c.stop()).ignore)
     )
 
+  /** At least 8, so the 8-fiber concurrency tests really hold 8 connections and race. */
+  val PoolSize = 16
+
   def configFor(c: PostgreSQLContainer): PostgresConfig =
-    PostgresConfig(c.jdbcUrl, c.username, c.password, maxPoolSize = 4)
+    PostgresConfig(c.jdbcUrl, c.username, c.password, maxPoolSize = PoolSize)
 
   /** A store over its own connection pool; the pool closes when `Scope` does. */
   def openStore(c: PostgreSQLContainer): ZIO[Scope, StoreError, CheckpointStore] =

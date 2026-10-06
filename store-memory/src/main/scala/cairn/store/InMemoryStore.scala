@@ -6,39 +6,39 @@ import zio.*
 /**
  * Ref-backed [[CheckpointStore]]. Survives for the life of the process, not beyond it.
  *
- * This is the store the test suite runs against — it enforces the same write-once rule as
- * `store-postgres` will, so a replay bug shows up here in milliseconds instead of under
+ * This is the store the test suite runs against - it enforces the same write-once rule as
+ * `store-postgres` does, so a replay bug shows up here in milliseconds instead of under
  * testcontainers. It is not a no-op double; for that, `CheckpointStore.none` lives in `core`.
  *
- * Two `Ref`s: checkpoints and attempt records are logically separate concerns (a checkpoint means
- * "final, replayable"; an attempt record means "this much was spent trying," possibly on a failure
- * with no checkpoint at all — see `AttemptRecord`'s doc comment) and are never queried together.
+ * One `Ref` holds everything: checkpoints, attempt records and run bindings. Every method is a
+ * single `get`, `update` or `modify` on it, so each is atomic and `delete` removes a run's
+ * checkpoints, attempts and binding in one step. Separate `Ref`s updated one after the other would
+ * let a `bindRun` land between the removals and see a run that is half deleted. (Checkpoints and
+ * attempt records remain logically separate concerns - a checkpoint means "final, replayable", an
+ * attempt record means "this much was spent trying", see `AttemptRecord` - they just share a lock.)
  */
-final class InMemoryStore(
-    checkpoints: Ref[Map[InMemoryStore.Key, Checkpoint]],
-    attempts: Ref[Chunk[AttemptRecord]]
-) extends CheckpointStore:
-  import InMemoryStore.Key
+final class InMemoryStore(state: Ref[InMemoryStore.State]) extends CheckpointStore:
+  import InMemoryStore.{Key, State}
 
   def get(runId: RunId, nodeId: NodeId, attempt: Attempt): IO[StoreError, Option[Checkpoint]] =
-    checkpoints.get.map(_.get(Key(runId, nodeId, attempt)))
+    state.get.map(_.checkpoints.get(Key(runId, nodeId, attempt)))
 
   /**
    * Write-once. `modify` gives the check and the insert as one atomic step, which is what a real
    * backend gets from a unique constraint rather than from a read-then-write.
    */
   def commit(checkpoint: Checkpoint): IO[StoreError, Unit] =
-    checkpoints
-      .modify { committed =>
+    state
+      .modify { s =>
         val key = Key(checkpoint.runId, checkpoint.nodeId, checkpoint.attempt)
-        if committed.contains(key) then
+        if s.checkpoints.contains(key) then
           (
             Some(
               StoreError.AlreadyCommitted(checkpoint.runId, checkpoint.nodeId, checkpoint.attempt)
             ),
-            committed
+            s
           )
-        else (None, committed.updated(key, checkpoint))
+        else (None, s.copy(checkpoints = s.checkpoints.updated(key, checkpoint)))
       }
       .flatMap {
         case Some(err) => ZIO.fail(err)
@@ -46,45 +46,68 @@ final class InMemoryStore(
       }
 
   def list(runId: RunId): IO[StoreError, Chunk[Checkpoint]] =
-    checkpoints.get.map { committed =>
+    state.get.map { s =>
       Chunk
-        .fromIterable(committed.collect { case (k, v) if k.runId == runId => v })
+        .fromIterable(s.checkpoints.collect { case (k, v) if k.runId == runId => v })
         .sortBy(c => (c.committedAt, c.nodeId.value, c.attempt.value))
     }
 
   def delete(runId: RunId): IO[StoreError, Unit] =
-    checkpoints.update(_.filterNot { case (k, _) => k.runId == runId }) *>
-      attempts.update(_.filterNot(_.runId == runId))
+    state.update { s =>
+      State(
+        s.checkpoints.filterNot { case (k, _) => k.runId == runId },
+        s.attempts.filterNot(_.runId == runId),
+        s.bindings - runId
+      )
+    }
+
+  def bindRun(runId: RunId, fingerprint: String): IO[StoreError, Binding] =
+    state.modify { s =>
+      s.bindings.get(runId) match
+        case Some(bound) => (Binding.Existing(bound), s)
+        case None =>
+          val hasRun =
+            s.checkpoints.keys.exists(_.runId == runId) || s.attempts.exists(_.runId == runId)
+          if hasRun then (Binding.Orphaned, s)
+          else (Binding.Fresh, s.copy(bindings = s.bindings.updated(runId, fingerprint)))
+    }
+
+  def runBinding(runId: RunId): IO[StoreError, Option[String]] =
+    state.get.map(_.bindings.get(runId))
 
   def recordAttempt(record: AttemptRecord): IO[StoreError, Unit] =
-    attempts.update(_ :+ record)
+    state.update(s => s.copy(attempts = s.attempts :+ record))
 
   def listAttempts(runId: RunId): IO[StoreError, Chunk[AttemptRecord]] =
-    attempts.get.map(_.filter(_.runId == runId))
+    state.get.map(_.attempts.filter(_.runId == runId))
 
   def costs(runId: RunId): IO[StoreError, Chunk[Money]] =
-    for
-      committed <- checkpoints.get
-      recorded <- attempts.get
-    yield Chunk.fromIterable(committed.values.filter(_.runId == runId).flatMap(_.cost)) ++
-      recorded.filter(_.runId == runId).flatMap(_.cost)
+    state.get.map { s =>
+      Chunk.fromIterable(s.checkpoints.values.filter(_.runId == runId).flatMap(_.cost)) ++
+        s.attempts.filter(_.runId == runId).flatMap(_.cost)
+    }
 
 object InMemoryStore:
   final private[store] case class Key(runId: RunId, nodeId: NodeId, attempt: Attempt)
+
+  final private[store] case class State(
+      checkpoints: Map[Key, Checkpoint],
+      attempts: Chunk[AttemptRecord],
+      bindings: Map[RunId, String]
+  )
+
+  private[store] object State:
+    val empty: State = State(Map.empty, Chunk.empty, Map.empty)
 
   /**
    * Returns `CheckpointStore`, not `InMemoryStore` - deliberately unchanged from before this turn's
    * work. Every existing test does `store <- InMemoryStore.make` then
    * `.provideEnvironment(ZEnvironment(store))` against a `CheckpointStore` requirement, and
    * `ZEnvironment` is invariant: widening this signature to `UIO[InMemoryStore]` would silently
-   * infer `ZEnvironment[InMemoryStore]` at every one of those call sites and break them all. Both
-   * new methods (`recordAttempt`, `listAttempts`) are on the trait itself, so nothing is lost by
-   * keeping this narrow.
+   * infer `ZEnvironment[InMemoryStore]` at every one of those call sites and break them all. Every
+   * method is on the trait itself, so nothing is lost by keeping this narrow.
    */
   val make: UIO[CheckpointStore] =
-    for
-      c <- Ref.make(Map.empty[Key, Checkpoint])
-      a <- Ref.make(Chunk.empty[AttemptRecord])
-    yield new InMemoryStore(c, a)
+    Ref.make(State.empty).map(new InMemoryStore(_))
 
   val layer: ULayer[CheckpointStore] = ZLayer(make)

@@ -67,7 +67,7 @@ object PostgresSchemaStampSpec extends ZIOSpecDefault:
         first <- open(c, "stamp_fresh")
         stamp <- scalar(c, "stamp_fresh", "SELECT version FROM cairn_schema_version")
         second <- open(c, "stamp_fresh")
-      yield assertTrue(first.isRight, stamp.contains("2"), second.isRight)
+      yield assertTrue(first.isRight, stamp.contains("3"), second.isRight)
     },
     test("the old cost_cents shape is rejected at startup and left as found") {
       for
@@ -84,7 +84,7 @@ object PostgresSchemaStampSpec extends ZIOSpecDefault:
             "WHERE table_name = 'cairn_checkpoint' AND column_name LIKE 'cost_%'"
         )
       yield assertTrue(
-        result.left.exists(_ == StoreError.SchemaMismatch(None, 2)),
+        result.left.exists(_ == StoreError.SchemaMismatch(None, 3)),
         // detection only: no stamp written, no table created, the old column still there
         !stampTable,
         !attemptTable,
@@ -99,7 +99,7 @@ object PostgresSchemaStampSpec extends ZIOSpecDefault:
         result <- open(c, "stamp_attempt_only")
         checkpointTable <- exists(c, "stamp_attempt_only", "cairn_checkpoint")
       yield assertTrue(
-        result.left.exists(_ == StoreError.SchemaMismatch(None, 2)),
+        result.left.exists(_ == StoreError.SchemaMismatch(None, 3)),
         !checkpointTable
       )
     },

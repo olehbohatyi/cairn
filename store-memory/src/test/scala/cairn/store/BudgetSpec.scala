@@ -73,6 +73,8 @@ object BudgetSpec extends ZIOSpecDefault:
             def commit(c: Checkpoint) = store.commit(c)
             def list(r: RunId) = reads.update(_ + 1) *> store.list(r)
             def delete(r: RunId) = store.delete(r)
+            def bindRun(r: RunId, f: String) = store.bindRun(r, f)
+            def runBinding(r: RunId) = store.runBinding(r)
             def recordAttempt(a: AttemptRecord) = store.recordAttempt(a)
             def listAttempts(r: RunId) = reads.update(_ + 1) *> store.listAttempts(r)
             def costs(r: RunId) = reads.update(_ + 1) *> store.costs(r)

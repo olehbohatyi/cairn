@@ -4,8 +4,9 @@ import cairn.store.InMemoryStore
 import zio.test.*
 
 /**
- * The contract run against `InMemoryStore`. Offline. This is what validates the contract's own
+ * The contracts run against `InMemoryStore`. Offline. This is what validates the contracts' own
  * assertions: a failure here is a bad test, not a bad Postgres store.
  */
 object InMemoryContractSpec extends ZIOSpecDefault:
-  def spec = CheckpointStoreContract.tests.provideShared(InMemoryStore.layer)
+  def spec =
+    (CheckpointStoreContract.tests + RunBindingContract.tests).provideShared(InMemoryStore.layer)

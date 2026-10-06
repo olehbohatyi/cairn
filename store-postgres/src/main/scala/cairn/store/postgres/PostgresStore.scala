@@ -89,9 +89,58 @@ final class PostgresStore private (ds: DataSource) extends CheckpointStore:
 
   def delete(runId: RunId): IO[StoreError, Unit] =
     transaction { conn =>
+      lockRun(conn, runId)
       update(conn, "DELETE FROM cairn_checkpoint WHERE run_id = ?", runId.value)
       update(conn, "DELETE FROM cairn_attempt WHERE run_id = ?", runId.value)
+      update(conn, "DELETE FROM cairn_run WHERE run_id = ?", runId.value)
     }
+
+  /**
+   * One transaction. `BindRun` is a single conditional insert: it writes the binding only if the
+   * run has no checkpoint and no attempt record (so an orphaned run is never bound) and only if
+   * there is no binding already (`ON CONFLICT DO NOTHING`, which waits for a concurrent uncommitted
+   * binder to finish). That the insert took effect is the update count, 1 or 0, not a second query:
+   * it is what makes exactly one of several concurrent binders see `Fresh`. When it did not, one
+   * more statement reads the winner's text; no row there means the insert was refused for an
+   * orphaned run.
+   *
+   * The first statement takes a transaction-scoped advisory lock on the run, and `delete` takes the
+   * same one. Without it the two statements of a bind can read different snapshots: measured
+   * against real Postgres, a bind racing a `delete` returned `Orphaned` for a run that was never
+   * orphaned in any single moment, in about 0.1% of races (5 of 4000), because the insert saw the
+   * old binding and checkpoint and the following select saw them deleted. The lock is a separate
+   * statement on purpose: in `READ COMMITTED` each statement takes its snapshot when it starts, so
+   * only a statement that begins after the lock is held sees everything committed before it.
+   * Concurrent checkpoint commits do not take the lock: a commit overlapping the first bind is
+   * either before it (`Orphaned`) or after it (`Fresh`), and both are valid.
+   */
+  def bindRun(runId: RunId, fingerprint: String): IO[StoreError, Binding] =
+    transaction { conn =>
+      lockRun(conn, runId)
+      val inserted = Using.resource(conn.prepareStatement(BindRun)) { ps =>
+        ps.setString(1, runId.value)
+        ps.setString(2, fingerprint)
+        ps.setString(3, runId.value)
+        ps.setString(4, runId.value)
+        ps.executeUpdate()
+      }
+      if inserted == 1 then Binding.Fresh
+      else
+        Using.resource(conn.prepareStatement(SelectBinding)) { ps =>
+          ps.setString(1, runId.value)
+          Using.resource(ps.executeQuery()) { rs =>
+            if rs.next() then Binding.Existing(rs.getString(1)) else Binding.Orphaned
+          }
+        }
+    }
+
+  def runBinding(runId: RunId): IO[StoreError, Option[String]] =
+    io { conn =>
+      Using.resource(conn.prepareStatement(SelectBinding)) { ps =>
+        ps.setString(1, runId.value)
+        Using.resource(ps.executeQuery())(rs => if rs.next() then Some(rs.getString(1)) else None)
+      }
+    }()
 
   def recordAttempt(record: AttemptRecord): IO[StoreError, Unit] =
     io { conn =>
@@ -269,6 +318,7 @@ object PostgresStore:
 
   private val UniqueViolation = "23505"
   private val MigrationLockKey = 727274L
+  private val RunLockClass = 727275
 
   /**
    * The storage schema this build writes: the two tables below, `cost_micros`, `JSON` values. Bump
@@ -281,8 +331,12 @@ object PostgresStore:
    * `<id>/judge` to `<id>/~judge` (and `accept`), and ids containing a backslash, `/` or `~` are
    * escaped, so rows written under 1 would no longer match the keys a resumed run computes and
    * would silently re-execute, re-billing any LLM-backed node or judge.
+   *
+   * 3: run bindings (`cairn_run`). A database written under 2 has runs with checkpoints and no
+   * binding, which `bindRun` reports as `Orphaned`, so it is rejected at startup and not left to
+   * fail on its first run.
    */
-  private[postgres] val SchemaVersion = 2
+  private[postgres] val SchemaVersion = 3
 
   /** What `migrate` does, given what it found. Pure, so the whole table is testable offline. */
   private[postgres] enum Migration:
@@ -334,7 +388,12 @@ object PostgresStore:
       |  output_tokens BIGINT,
       |  recorded_at   TIMESTAMPTZ NOT NULL
       |)""".stripMargin,
-    "CREATE INDEX IF NOT EXISTS cairn_attempt_run ON cairn_attempt (run_id)"
+    "CREATE INDEX IF NOT EXISTS cairn_attempt_run ON cairn_attempt (run_id)",
+    """CREATE TABLE IF NOT EXISTS cairn_run (
+      |  run_id      TEXT        PRIMARY KEY,
+      |  fingerprint TEXT        NOT NULL,
+      |  bound_at    TIMESTAMPTZ NOT NULL
+      |)""".stripMargin
   )
 
   private val Columns =
@@ -362,6 +421,14 @@ object PostgresStore:
       "AND cost_micros IS NOT NULL AND currency IS NOT NULL " +
       "UNION ALL SELECT cost_micros, currency FROM cairn_attempt WHERE run_id = ? " +
       "AND cost_micros IS NOT NULL AND currency IS NOT NULL"
+
+  private val BindRun =
+    "INSERT INTO cairn_run (run_id, fingerprint, bound_at) SELECT ?, ?, now() " +
+      "WHERE NOT EXISTS (SELECT 1 FROM cairn_checkpoint WHERE run_id = ?) " +
+      "AND NOT EXISTS (SELECT 1 FROM cairn_attempt WHERE run_id = ?) " +
+      "ON CONFLICT (run_id) DO NOTHING"
+
+  private val SelectBinding = "SELECT fingerprint FROM cairn_run WHERE run_id = ?"
 
   private val SelectAttempts =
     "SELECT run_id, node_id, attempt, outcome, cost_micros, currency, input_tokens, " +
@@ -416,6 +483,21 @@ object PostgresStore:
 
   private def toOffset(instant: Instant): OffsetDateTime =
     OffsetDateTime.ofInstant(instant, ZoneOffset.UTC)
+
+  /**
+   * Serialises the transactions that bind or delete one run. Keyed on a class constant and the
+   * run's hash, in the two-int form of the advisory lock, which has its own key space apart from
+   * the one-bigint form `migrate` uses (checked against real Postgres in `PostgresRunBindingSpec`,
+   * including the pair that would alias the migration key). A hash collision between two runs only
+   * makes them wait for each other.
+   */
+  private def lockRun(conn: Connection, runId: RunId): Unit =
+    Using.resource(conn.prepareStatement("SELECT pg_advisory_xact_lock(?, hashtext(?))")) { ps =>
+      ps.setInt(1, RunLockClass)
+      ps.setString(2, runId.value)
+      Using.resource(ps.executeQuery())(_.next())
+      ()
+    }
 
   private def update(conn: Connection, sql: String, param: String): Unit =
     Using.resource(conn.prepareStatement(sql)) { ps =>
