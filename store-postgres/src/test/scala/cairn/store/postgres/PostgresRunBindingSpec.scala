@@ -87,6 +87,48 @@ object PostgresRunBindingSpec extends ZIOSpecDefault:
         }
       yield assertTrue(!tried._1, tried._2, tried._3)
     },
+    test(
+      "a renamed node under the same RunId is refused across a pool restart; the graph itself resumes"
+    ) {
+      // The binding is on disk. A second pool, a different graph: refused before any node runs, and
+      // nothing is billed again. A third pool, the original graph: resumes and replays.
+      val intSchema = zio.schema.Schema.primitive[Int]
+      def counted(id: String, calls: Ref[Int]): Node.Effect[Any, Nothing, Int, Int] =
+        Node.Effect(NodeId(id), i => calls.update(_ + 1).as(i * 2), intSchema)
+      def graph(second: String, calls: Ref[Int]): Node[Any, Nothing, Int, Int] =
+        Node.Seq(NodeId("s"), counted("a", calls), counted(second, calls))
+      def runOn(c: PostgreSQLContainer, g: Node[Any, Nothing, Int, Int]) =
+        ZIO.scoped(
+          PostgresTestSupport
+            .openStore(c)
+            .flatMap(store =>
+              Interpreter
+                .run(g, 1, RunId("pg-renamed"))
+                .provideEnvironment(ZEnvironment(store))
+                .either
+            )
+        )
+      for
+        c <- ZIO.service[PostgreSQLContainer]
+        calls <- Ref.make(0)
+        first <- runOn(c, graph("b", calls))
+        afterFirst <- calls.get
+        renamed <- runOn(c, graph("b2", calls))
+        afterRenamed <- calls.get
+        resumed <- runOn(c, graph("b", calls))
+        afterResumed <- calls.get
+      yield assertTrue(
+        first == Right(4),
+        afterFirst == 2,
+        renamed.left.exists {
+          case GraphError.StoreFailed(_, StoreError.GraphMismatch(_, _)) => true
+          case _ => false
+        },
+        afterRenamed == 2,
+        resumed == Right(4),
+        afterResumed == 2
+      )
+    },
     test("the test pool is at least as large as the 8 fibers the concurrency tests start") {
       for c <- ZIO.service[PostgreSQLContainer]
       yield assertTrue(PostgresTestSupport.configFor(c).maxPoolSize >= 8)

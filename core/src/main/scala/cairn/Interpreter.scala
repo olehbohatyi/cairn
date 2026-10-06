@@ -26,13 +26,48 @@ object Interpreter:
    * `attempt` starts at [[Attempt.first]] and is advanced only by [[Node.Loop]], never by crash
    * recovery. `path` starts at [[Path.root]] - see `Path`'s doc comment for what it does and does
    * not disambiguate.
+   *
+   * Before any node runs this binds `runId` to the graph's [[Fingerprint]] in the store: one write
+   * and so one more transaction per call, a resume included. A run that already has a binding must
+   * be given a graph with the same fingerprint, or this fails with [[StoreError.GraphMismatch]]
+   * (wrapped in `GraphError.StoreFailed` under the root node's id) having run and billed nothing; a
+   * run that has checkpoints but no binding fails with [[StoreError.BindingMissing]]. There is no
+   * supported way past either: `store.delete(runId)` discards the run's checkpoints and starts it
+   * over. Against `CheckpointStore.none` the bind remembers nothing, so it never refuses.
    */
   def run[R, E, I, O](
       node: Node[R, E, I, O],
       input: I,
       runId: RunId
   ): ZIO[R & CheckpointStore, GraphError[E], O] =
-    run(node, input, runId, Attempt.first, Path.root)
+    bind(node, runId) *> run(node, input, runId, Attempt.first, Path.root)
+
+  /**
+   * Binds the run to the graph before any node runs, so a graph that is not the run's own is
+   * refused having executed and billed nothing. `Fresh` proceeds without comparing: the text just
+   * written is the current one. `Existing` compares the stored text with the current graph.
+   * `Orphaned` is refused.
+   */
+  private def bind(
+      node: Node[?, ?, ?, ?],
+      runId: RunId
+  ): ZIO[CheckpointStore, GraphError[Nothing], Unit] =
+    val current = Fingerprint.of(node)
+    ZIO.serviceWithZIO[CheckpointStore] { store =>
+      store
+        .bindRun(runId, current.text)
+        .mapError(GraphError.StoreFailed(node.id, _))
+        .flatMap {
+          case Binding.Fresh => ZIO.unit
+          case Binding.Existing(stored) =>
+            Fingerprint.compare(stored, current) match
+              case Fingerprint.Comparison.Same => ZIO.unit
+              case other =>
+                ZIO.fail(GraphError.StoreFailed(node.id, StoreError.GraphMismatch(runId, other)))
+          case Binding.Orphaned =>
+            ZIO.fail(GraphError.StoreFailed(node.id, StoreError.BindingMissing(runId)))
+        }
+    }
 
   private def run[R, E, I, O](
       node: Node[R, E, I, O],

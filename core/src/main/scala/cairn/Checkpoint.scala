@@ -108,6 +108,23 @@ enum StoreError:
    */
   case SchemaMismatch(found: Option[Int], expected: Int)
 
+  /**
+   * The graph given to `Interpreter.run` is not the graph the run was bound to when it first ran
+   * (see [[Fingerprint]]), so running it would re-execute renamed, inserted or removed nodes under
+   * a reused `RunId` and bill for them again. Raised before any node runs. `comparison` is what
+   * `Fingerprint.compare` found and is never `Same`: the one place this is built is the case that
+   * follows `Same`.
+   */
+  case GraphMismatch(runId: RunId, comparison: Fingerprint.Comparison)
+
+  /**
+   * The run has checkpoints or attempt records but no binding, so there is no graph to compare
+   * with. Adopting the current graph would make the guard skippable for any run whose binding was
+   * lost, so it is refused. Reachable only by writing to a store without going through
+   * `Interpreter.run` (a test that commits by hand) or by losing the binding row.
+   */
+  case BindingMissing(runId: RunId)
+
 /**
  * What binding a run to a graph found, decided in one atomic step by the store.
  */
