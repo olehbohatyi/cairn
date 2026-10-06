@@ -141,10 +141,14 @@ suite runs in milliseconds, costs nothing, and is deterministic.
 | `cairn-store-postgres` | Postgres over JDBC | the default |
 | `cairn-store-dbos` | [DBOS](https://github.com/dbos-inc) via `dbos4s` | teams already running DBOS |
 
-`CheckpointStore` is a seven-method trait — `get`/`commit`/`list`/`delete` for
+`CheckpointStore` is a nine-method trait — `get`/`commit`/`list`/`delete` for
 checkpoints, `recordAttempt`/`listAttempts` for the audit trail of what a failed
-attempt cost, and `costs` for what a budget sums. Writing one for your own store
-is still close to an afternoon.
+attempt cost, `costs` for what a budget sums, and `bindRun`/`runBinding` for the
+binding of a run to its graph, which is what stops a renamed node under a reused
+`RunId` from running and billing again. Writing one is a small job with one hard
+part: `bindRun` must be a single atomic decision, and `delete` atomic with it. The
+contracts in `store-postgres`'s tests, races included, are what check exactly that
+for the stores in this repository.
 
 ## Relationship to other tools
 
