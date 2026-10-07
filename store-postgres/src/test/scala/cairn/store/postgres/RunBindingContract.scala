@@ -552,5 +552,39 @@ object RunBindingContract:
             .map(all => assertTrue(all.forall(identity)))
         }
       }
+    ),
+    suite("all operations together")(
+      test("a mix of every operation over a few runs, from 12 fibers, completes with no error") {
+        // 12 fibers, 150 operations each, over 3 runs, drawing from bind, read, rebind, adopt, delete,
+        // commit and history. Every operation takes the same per-run lock at most once and never
+        // calls another locked operation, so none should wait on another it holds. A deadlock would
+        // surface as a store error (Postgres aborts one side) or as the timeout. `AlreadyCommitted`
+        // is the one expected error: two fibers committing the same key.
+        val runs = Vector(RunId("mix-0"), RunId("mix-1"), RunId("mix-2"))
+        withStore { store =>
+          def operation: UIO[Option[StoreError]] =
+            for
+              r <- Random.nextIntBounded(runs.size)
+              kind <- Random.nextIntBounded(7)
+              t <- Random.nextIntBounded(4)
+              run = runs(r)
+              result <- (kind match
+                case 0 => store.bindRun(run, b(s"t$t")).unit
+                case 1 => store.runBinding(run).unit
+                case 2 => store.rebindRun(run, b(s"t$t"), b(s"t${(t + 1) % 4}"), None, t1).unit
+                case 3 => store.adoptOrphan(run, b(s"t$t"), "mix", t1).unit
+                case 4 => store.delete(run)
+                case 5 =>
+                  store.commit(checkpoint(run, s"n$t")).catchSome {
+                    case _: StoreError.AlreadyCommitted => ZIO.unit
+                  }
+                case _ => store.rebindHistory(run).unit
+              ).either
+            yield result.left.toOption
+          ZIO
+            .foreachPar(0 until 12)(_ => ZIO.foreach(0 until 150)(_ => operation))
+            .map(all => assertTrue(all.flatten.flatten.isEmpty, all.map(_.size).sum == 1800))
+        }
+      } @@ TestAspect.timeout(2.minutes)
     )
   )
