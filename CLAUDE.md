@@ -603,7 +603,7 @@ Recorded at the code that would change, not just here.
   (`FingerprintSpec`, one-node `Gate` literal), so that change touches it too.
 - **Storage-schema stamp: BUILT (`store-postgres`).** `cairn_schema_version`
   holds one row, enforced by a `BOOLEAN PRIMARY KEY CHECK`, with the version
-  this build writes (`PostgresStore.SchemaVersion`, now 3: see the verdict-key
+  this build writes (`PostgresStore.SchemaVersion`, now 4: see the verdict-key
   and graph-identity bullets). `migrate` reads it under the advisory lock and
   decides before running any DDL (`PostgresStore.decide`, pure, tested offline):
   no stamp and no tables creates and stamps; this
@@ -627,15 +627,15 @@ Recorded at the code that would change, not just here.
   stamp row left behind by a crash (DDL is transactional, so the stamp and the
   tables appear together or not at all, but that is Postgres's guarantee and is
   not tested here).
-- **Graph identity under a reused `RunId`: BUILT for the structural check;
-  `GraphVersion` and `rebind` DESIGNED, not built.** Two silent failures, which
-  need different checks. (1) *Structural*: rename, insert or
+- **Graph identity under a reused `RunId`: BUILT, the structural check,
+  `GraphVersion`, `rebind` and `adoptOrphan`.** Two silent failures, which need
+  different checks. (1) *Structural*: rename, insert or
   remove a node under a reused `RunId` and nothing fails; the renamed node
   finds no checkpoint and runs again, which re-bills. `DecodeFailed` cannot
   catch it, because there is no stored value to decode. (2) *Same id, same
   output type, different logic*: the `Right(6)` where that graph alone gives
   `500` (see node id collisions). Closures cannot be fingerprinted, so only a
-  caller-supplied version catches it.
+  caller-supplied version catches it, and only once the caller bumps it.
 
   Built: a per-run binding (`cairn_run`, one row per run) written once and
   atomically by `Interpreter.run` before any node runs, and compared on every
@@ -650,13 +650,42 @@ Recorded at the code that would change, not just here.
   which stays `private[cairn]`; the stores receive the canonical text and never
   the graph.
 
-  Designed, not built: the caller's name and version, from
-  `GraphVersion.within(name, version)(run)` following the `Budget.within`
-  precedent (not `Graph`, which the README reserves for the builder), and
-  `rebind(runId, expectedOld, new)`, compare-and-swap and audited, checkpoints
-  untouched because the caller is vouching for compatibility. A `Fingerprint`
-  format change (the `Node.Effect` currency field) reads as `FormatChanged`, not
-  a mismatch.
+  Built, versions: a run is bound to a `Bound`, the fingerprint text and an
+  optional `GraphVersion` (a name and a version, both compared, blank parts and
+  NUL refused by `GraphVersion.of`), supplied with `GraphVersion.within(v)(run)`
+  following the `Budget.within` precedent (not `Graph`, which the README
+  reserves for the builder). `Interpreter.run` compares the version first, as
+  the caller's explicit statement, and then the structure. A different version
+  is `VersionMismatch(runId, stored, supplied, structure)`, and `structure` is
+  always attached, `Same` included: a closure-only change that the caller marked
+  with a new version has an unchanged structure, and `StoreError.describe` says
+  "structure unchanged" in words so the error is not doubted. The same version
+  with another structure is the `GraphMismatch` above. A versioned run given no
+  version, and an unversioned run given one, are both refused, since otherwise
+  omitting `within` would skip the check. So the closure hole closes for a caller
+  who bumps the version, and stays open for one who does not (`GraphBindingSpec`
+  pins both).
+
+  Built, the way past the guard, as the operator surface `GraphBinding` in `core`
+  (`Interpreter` never calls it). `rebind(runId, graph, expected, reason)` is a
+  compare-and-swap on the exact `expected` `Bound`, text and version: if it
+  matches, the binding becomes the new graph's under the ambient version, an
+  audit row (old and new, both fields, the time, an optional reason) is written
+  in the same step, and the result reports the structural comparison it
+  overrode; if not, nothing changes and nothing is recorded, and the result says
+  what the binding is. `adoptOrphan(runId, graph, reason)` is the explicit way
+  past `BindingMissing`, a separate method and not a case of `rebind`, because it
+  binds over checkpoints this graph may not have written: it requires a reason,
+  writes an audit row, and refuses a bound run and an empty one. Neither touches
+  checkpoints, and neither checks that the new graph is compatible with them; the
+  caller vouches. That has a consequence worth knowing: a rebind does not migrate
+  keys, so a change that moves an existing node's position, such as wrapping it
+  in a `Seq`, runs that node again and bills it again, while a new `FanOut`
+  branch keeps every existing key. `delete` leaves the audit rows
+  (`cairn_run_rebind` has no foreign key): the audit exists for after the fact,
+  and deleting a run is when what was rebound before it matters most. A
+  `Fingerprint` format change (the `Node.Effect` currency field) reads as
+  `FormatChanged`, not a mismatch.
 
   Decided up front: the structural check is on by default. A stored row with no
   version, when a version is later supplied, is a mismatch, not a silent skip. A
@@ -751,12 +780,34 @@ Recorded at the code that would change, not just here.
   runs. A checkpoint commit overlapping the first bind gives `Fresh` (bind first)
   or `Orphaned` (commit first), both valid; with the lock the commit wins almost
   always (1999 to 1 in 2000), without it about evenly (1066 to 934).
-  `PostgresStore.SchemaVersion` is 3, so a database an earlier build created is
-  rejected at startup and not left to fail on its first run.
+  `PostgresStore.SchemaVersion` is 4 (3 added `cairn_run`; 4 added the graph
+  name and version columns and `cairn_run_rebind`, which `CREATE TABLE IF NOT
+  EXISTS` cannot add to an existing table), so a database an earlier build
+  created is rejected at startup and not left to fail on its first run.
 
-  Verified by the store contract `RunBindingContract` (12 tests, run against both
-  stores, the 8-fiber ones on a pool of 16), `GraphBindingSpec` (11),
-  `PostgresRunBindingSpec` (5), and by breaking the code 20 ways, each caught: 8
+  The rebind and adopt operations were raced against real Postgres before their
+  lock was written, 5000 races each, with bind and delete keeping theirs. Rebind
+  against delete, against a bind and against another rebind, and adopt against a
+  bind, showed no anomaly; rebind against `Interpreter.run` (3000 races) showed
+  none either (2977 times the rebind went first and the run was refused having
+  run nothing, 23 times the run went first and ran), so the lock is unproven for
+  those. Adopt against delete ended with a binding and no checkpoints in 223 of
+  5000 races (4.5%), a state neither serial order produces: the insert saw the
+  checkpoint in its snapshot while the delete's `DELETE FROM cairn_run` found no
+  row yet, so the delete left behind the binding the adopt then wrote. All five
+  operations now take the per-run lock, and with it there were no anomalies in
+  25000 races, both serial orders occurring evenly. Without the lock, rebind
+  against delete produced only the rebind-first order in 5000 races, so it could
+  not have shown a delete-first anomaly. The in-suite race tests are tripwires:
+  removing the lock from `adoptOrphan` failed the contract in 4 of 4 runs, and
+  removing it from `rebindRun` in 0 of 3, which agrees with the measurement that
+  the lock is unproven there. It is kept for consistency with the one race that
+  did go wrong.
+
+  Verified by the store contract `RunBindingContract` (28 tests, run against both
+  stores, the 8-fiber ones on a pool of 16), `GraphBindingSpec` (24),
+  `PostgresRunBindingSpec` (8), `GraphVersionSpec` (5), and by breaking the code
+  41 ways, 40 caught and one not (the lock removed from `rebindRun`, above): 8
   in the in-memory store, 7 in the Postgres store, 5 in `Interpreter` (the
   compare skipped, `Orphaned` treated as `Fresh`, a non-`Same` result ignored,
   the bind after the run, and the compare done before the bind). Coverage limits:
@@ -776,14 +827,17 @@ Recorded at the code that would change, not just here.
   (cell spread 104 to 156 ms). `Fingerprint.of` itself takes about 0.4 to 0.55 ms
   for 50 nodes and 1 to 5 microseconds for one.
 
-  The upgrade path, and a dependency: the guard is on by default with no
-  supported way past it. A graph change under an in-flight `RunId`, a stored text
-  of another format version, an unreadable one, all fail `StoreFailed`. The only
-  supported action is `store.delete(runId)`, which discards the checkpoints and
-  re-bills the whole run. For now that strands in-flight runs on every graph
-  change: a run suspended on Friday, a deploy, an approval on Monday. Nothing is
-  deployed, so it is acceptable today, but `rebind` must land before `Gate` and
-  before any release.
+  The upgrade path. The guard is on by default. A graph change under an
+  in-flight `RunId`, a stored text of another format version, an unreadable one,
+  all fail `StoreFailed`, and the supported ways past it are `GraphBinding.rebind`
+  (keeps the committed checkpoints, with the position caveat above),
+  `GraphBinding.adoptOrphan`, and `store.delete(runId)` (discards the checkpoints
+  and re-bills the whole run). So a run suspended on Friday and a deploy before
+  Monday's approval is no longer stranded: an operator rebinds it, and the
+  dependency that `rebind` land before `Gate` and before any release is met.
+  What remains is that someone has to do it, and that a rebind is an assertion:
+  nothing checks the new graph against the committed values beyond the decoder
+  on replay.
 
   What the fingerprint cannot see: anything in a closure (`Effect.run`, a prompt,
   the model, `maxTokens`, `join`, `accept`, `when`, `Judge.check`), a
@@ -820,8 +874,9 @@ Recorded at the code that would change, not just here.
   recorded the same way, under its derived key. `listAttempts` reads them back;
   replay logic does not consume them, but a `Budget` counts their cost, through
   `CheckpointStore.costs`. `CheckpointStore` was seven methods then, not four,
-  and is nine now (`bindRun` and `runBinding` came with the graph guard); the
-  README's method count and "afternoon" line are kept to match.
+  and is twelve now (`bindRun` and `runBinding` came with the graph guard,
+  `rebindRun`, `adoptOrphan` and `rebindHistory` with its way past); the README's
+  method count and "afternoon" line are kept to match.
 - **`Spend` accumulation assumes single-currency pricing: FIXED as a typed
   failure; construction-time validation not possible today.** `Money.+` and
   `Spend.+` return `Either[CurrencyMismatch, _]`, and `Cost.report` is
@@ -874,7 +929,7 @@ Recorded at the code that would change, not just here.
   drops the table - a harder failure than "wrong data," but a louder and
   safer one.
   Since the schema stamp (its bullet is above), that database is rejected at
-  startup with `StoreError.SchemaMismatch(None, 3)`, tested against the old
+  startup with `StoreError.SchemaMismatch(None, 4)`, tested against the old
   `cost_cents` shape, and left untouched. The stamp also rejects every
   database an earlier build created, correct shape included: they have tables
   and no stamp. Drop them; nothing is deployed.
