@@ -19,9 +19,11 @@ object GraphBinding:
     /**
      * The binding is now the new graph's. `overridden` is what `Fingerprint.compare` says about the
      * old structure against the new one: what the caller vouched for. It is `Same` when only the
-     * version moved.
+     * version moved. `written` is the `Bound` now stored: the new fingerprint and the ambient
+     * version, which is `None` for a rebind made outside `GraphVersion.within`. Check it, since
+     * `overridden` cannot show a version that was dropped.
      */
-    case Rebound(overridden: Fingerprint.Comparison)
+    case Rebound(overridden: Fingerprint.Comparison, written: Bound)
 
     /** The binding was not `expected`; nothing changed. `actual` is what it is. */
     case Stale(actual: Option[Bound])
@@ -54,7 +56,8 @@ object GraphBinding:
     yield result match
       case Rebind.Rebound =>
         RebindResult.Rebound(
-          Fingerprint.compare(expected.fingerprint, Fingerprint(replacement.fingerprint))
+          Fingerprint.compare(expected.fingerprint, Fingerprint(replacement.fingerprint)),
+          replacement
         )
       case Rebind.Stale(actual) => RebindResult.Stale(actual)
 

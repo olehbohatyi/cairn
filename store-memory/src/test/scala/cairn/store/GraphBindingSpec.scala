@@ -478,10 +478,12 @@ object GraphBindingSpec extends ZIOSpecDefault:
       yield assertTrue(
         refused.isLeft,
         rebound == GraphBinding.RebindResult.Rebound(
-          Fingerprint.compare(expected.fingerprint, Fingerprint.of(three))
+          Fingerprint.compare(expected.fingerprint, Fingerprint.of(three)),
+          Bound(Fingerprint.of(three).text, None)
         ),
         rebound == GraphBinding.RebindResult.Rebound(
-          different(Fingerprint.Difference.Extra("[\"f#2\",\"z\"]"))
+          different(Fingerprint.Difference.Extra("[\"f#2\",\"z\"]")),
+          Bound(Fingerprint.of(three).text, None)
         ),
         resumed == Right(3),
         // the committed branches are replayed, not run again; only the new one runs
@@ -509,11 +511,37 @@ object GraphBindingSpec extends ZIOSpecDefault:
         history <- store.rebindHistory(RunId("r"))
         ran <- calls.get
       yield assertTrue(
-        rebound == GraphBinding.RebindResult.Rebound(Fingerprint.Comparison.Same),
+        rebound == GraphBinding.RebindResult.Rebound(
+          Fingerprint.Comparison.Same,
+          Bound(Fingerprint.of(graph).text, Some(v("claims", "4")))
+        ),
         resumed == Right(2),
         ran == 1,
         history.map(r => (r.old.flatMap(_.version), r.replacement.version)) ==
           Chunk((Some(v("claims", "3")), Some(v("claims", "4"))))
+      )
+    },
+    test("a rebind made outside `within` reports the version it dropped in what it wrote") {
+      for
+        calls <- Ref.make(0)
+        store <- InMemoryStore.make
+        graph = counted("a", calls)
+        _ <- runVersioned(store, graph, "r", Some(v("claims", "3")))
+        expected = Bound(Fingerprint.of(graph).text, Some(v("claims", "3")))
+        rebound <- GraphBinding
+          .rebind(RunId("r"), graph, expected)
+          .provideEnvironment(ZEnvironment(store))
+        bound <- store.runBinding(RunId("r"))
+        versioned <- runVersioned(store, graph, "r", Some(v("claims", "3")))
+      yield assertTrue(
+        // the structure is unchanged, so `overridden` shows nothing wrong
+        rebound == GraphBinding.RebindResult.Rebound(
+          Fingerprint.Comparison.Same,
+          Bound(Fingerprint.of(graph).text, None)
+        ),
+        bound == Some(Bound(Fingerprint.of(graph).text, None)),
+        // and the run now refuses the version it was bound under
+        versioned.isLeft
       )
     },
     test("a stale rebind changes nothing: the new graph is still refused and no audit row exists") {
