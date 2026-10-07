@@ -786,25 +786,41 @@ Recorded at the code that would change, not just here.
   created is rejected at startup and not left to fail on its first run.
 
   The rebind and adopt operations were raced against real Postgres before their
-  lock was written, 5000 races each, with bind and delete keeping theirs. Rebind
-  against delete, against a bind and against another rebind, and adopt against a
-  bind, showed no anomaly; rebind against `Interpreter.run` (3000 races) showed
-  none either (2977 times the rebind went first and the run was refused having
-  run nothing, 23 times the run went first and ran), so the lock is unproven for
-  those. Adopt against delete ended with a binding and no checkpoints in 223 of
-  5000 races (4.5%), a state neither serial order produces: the insert saw the
-  checkpoint in its snapshot while the delete's `DELETE FROM cairn_run` found no
-  row yet, so the delete left behind the binding the adopt then wrote. All five
-  operations now take the per-run lock, and with it there were no anomalies in
-  25000 races, both serial orders occurring evenly. Without the lock, rebind
-  against delete produced only the rebind-first order in 5000 races, so it could
-  not have shown a delete-first anomaly. The in-suite race tests are tripwires:
-  removing the lock from `adoptOrphan` failed the contract in 4 of 4 runs, and
-  removing it from `rebindRun` in 0 of 3, which agrees with the measurement that
-  the lock is unproven there. It is kept for consistency with the one race that
-  did go wrong.
+  lock was written, 5000 races each, with bind and delete keeping theirs. What
+  each measurement can and cannot show, by pair:
 
-  Verified by the store contract `RunBindingContract` (28 tests, run against both
+  - Rebind against delete: only the rebind-first order occurred (5000 of 5000),
+    so delete-first never happened and this measurement could not have shown an
+    anomaly in it. One order observed, nothing more.
+  - Rebind against rebind (2505 / 2495) and adopt against bind (3796 / 1204):
+    both serial orders occurred in numbers, 0 anomalies in 5000 each, a 95% upper
+    bound of about 0.06% per pair (rule of three, 3 / 5000).
+  - Rebind against bind (4997 / 3): both orders occurred, but the minority one
+    only 3 times, so an anomaly that needs it is bounded by nothing useful (the
+    rule of three on 3 samples is 100%). 0 anomalies in 5000 is a statement about
+    the common order.
+  - Rebind against `Interpreter.run` (3000): 2977 times the rebind went first and
+    the run was refused having run nothing, 23 times the run went first and ran, 0
+    anomalies. This shows the guard holds across a rebind. It does not show the
+    lock is needed for it, since nothing went wrong without the lock.
+  - Adopt against delete: a binding and no checkpoints in 223 of 5000 races
+    (4.5%), a state neither serial order produces. The insert saw the checkpoint
+    in its snapshot while the delete's `DELETE FROM cairn_run` found no row yet,
+    so the delete left behind the binding the adopt then wrote. This is the one
+    race that went wrong, and the one the lock is measured to fix.
+
+  All five operations now take the per-run lock, and with it there were no
+  anomalies in 25000 races, both serial orders occurring evenly. For rebind the
+  lock is therefore there for consistency, not because a race was shown. The
+  in-suite race tests are tripwires: removing the lock from `adoptOrphan` failed
+  the contract in 4 of 4 runs, and removing it from `rebindRun` in 0 of 3, which
+  agrees with the measurement. No operation takes a second lock or calls another
+  locked method: each takes the one per-run lock first, in its own transaction on
+  its own connection. A 12-fiber test running every operation over three runs
+  completes with no error on both stores, and fails (deadlock detected, `Backend`)
+  when `bindRun` and `rebindRun` are made to take a second run's lock.
+
+  Verified by the store contract `RunBindingContract` (29 tests, run against both
   stores, the 8-fiber ones on a pool of 16), `GraphBindingSpec` (24),
   `PostgresRunBindingSpec` (8), `GraphVersionSpec` (5), and by breaking the code
   41 ways, 40 caught and one not (the lock removed from `rebindRun`, above): 8
@@ -821,8 +837,11 @@ Recorded at the code that would change, not just here.
 
   Cost, one-node run, real Postgres, a container on the same host: the bind adds
   about 3.2 and 3.35 ms on a fresh `RunId` (lock plus an insert that takes effect;
-  medians of 3 and then 7 trials, 5.62 against 2.27 ms), and about 4.45 ms on a
-  resume (lock, an insert that does nothing, a select; 7 trials, 5.62 against
+  medians of 3 and then 7 trials, 5.62 against 2.27 ms), and about 4.25 ms on a
+  resume (lock, an insert that does nothing, a select; the median of the 7
+  per-trial differences, whose medians were 5.52 against 1.25 ms, a difference of
+  4.27; the differences ranged 3.77 to 5.48 ms, measured again after the graph name and
+  version columns were added; the earlier figure was 4.45 ms, 5.62 against
   1.17 ms), which is the case the guard exists for. Fifty nodes is within noise
   (cell spread 104 to 156 ms). `Fingerprint.of` itself takes about 0.4 to 0.55 ms
   for 50 nodes and 1 to 5 microseconds for one.

@@ -140,10 +140,13 @@ final class PostgresStore private (ds: DataSource) extends CheckpointStore:
    * is.
    *
    * Takes the same per-run lock as bind and delete. Measured against real Postgres without it, 5000
-   * races each of rebind against delete, against a bind and against another rebind showed no
-   * anomaly, and neither did a rebind against `Interpreter.run` (3000 races), so for those the lock
-   * is unproven and is kept for consistency with the one race that did go wrong (see
-   * `adoptOrphan`).
+   * races each: against delete only the rebind-first order occurred, so it could not have shown a
+   * delete-first anomaly; against another rebind (2505 / 2495) both orders occurred in numbers and
+   * there were no anomalies (95% upper bound about 0.06%); against a bind the second order occurred
+   * only 3 times, so no useful bound holds for an anomaly that needs it; against `Interpreter.run`
+   * (3000) the guard held across a rebind, which does not show the lock is needed. The lock is kept
+   * for consistency with the one race that did go wrong (see `adoptOrphan`), not because one was
+   * shown here.
    */
   def rebindRun(
       runId: RunId,
@@ -629,11 +632,11 @@ object PostgresStore:
     OffsetDateTime.ofInstant(instant, ZoneOffset.UTC)
 
   /**
-   * Serialises the transactions that bind or delete one run. Keyed on a class constant and the
-   * run's hash, in the two-int form of the advisory lock, which has its own key space apart from
-   * the one-bigint form `migrate` uses (checked against real Postgres in `PostgresRunBindingSpec`,
-   * including the pair that would alias the migration key). A hash collision between two runs only
-   * makes them wait for each other.
+   * Serialises the transactions that bind, rebind, adopt or delete one run. Keyed on a class
+   * constant and the run's hash, in the two-int form of the advisory lock, which has its own key
+   * space apart from the one-bigint form `migrate` uses (checked against real Postgres in
+   * `PostgresRunBindingSpec`, including the pair that would alias the migration key). A hash
+   * collision between two runs only makes them wait for each other.
    */
   private def lockRun(conn: Connection, runId: RunId): Unit =
     Using.resource(conn.prepareStatement("SELECT pg_advisory_xact_lock(?, hashtext(?))")) { ps =>
