@@ -40,7 +40,26 @@ object Interpreter:
       input: I,
       runId: RunId
   ): ZIO[R & CheckpointStore, GraphError[E], O] =
+    runOutcome(node, input, runId).flatMap {
+      case Outcome.Done(value) => ZIO.succeed(value)
+      // Unreachable until `Gate` is interpreted: only the test seam produces a `Held`.
+      case Outcome.Held(at) => notYetInterpreted(node.id, s"Week 5: held at ${at.mkString(", ")}")
+    }
+
+  private[cairn] def runOutcome[R, E, I, O](
+      node: Node[R, E, I, O],
+      input: I,
+      runId: RunId
+  ): ZIO[R & CheckpointStore, GraphError[E], Outcome[O]] =
     bind(node, runId) *> run(node, input, runId, Attempt.first, Path.root)
+
+  /**
+   * Test seam, removed when `Gate` can produce a `Held` itself: an `Effect` whose id is in the set,
+   * once its value is committed or replayed, reports `Held` instead of `Done`. Like `Budget.ref` it
+   * is read-only configuration set through `locally`, and the default is empty.
+   */
+  private[cairn] val holdAfter: FiberRef[Set[NodeId]] =
+    Unsafe.unsafely(FiberRef.unsafe.make(Set.empty[NodeId]))
 
   /**
    * Binds the run to the graph before any node runs, so a graph that is not the run's own is
@@ -87,10 +106,15 @@ object Interpreter:
       runId: RunId,
       attempt: Attempt,
       path: Path
-  ): ZIO[R & CheckpointStore, GraphError[E], O] =
+  ): ZIO[R & CheckpointStore, GraphError[E], Outcome[O]] =
     node match
       case n: Node.Effect[R, E, I, O] =>
-        effect(n, input, runId, attempt, path)
+        effect(n, input, runId, attempt, path).flatMap(value =>
+          holdAfter.get.map(held =>
+            if held.contains(n.id) then Outcome.Held(NonEmptyChunk(path.qualify(n.id).value))
+            else Outcome.Done(value)
+          )
+        )
 
       case n: Node.Seq[R, E, I, ?, O] =>
         runSeq(n, input, runId, attempt, path)
@@ -119,12 +143,23 @@ object Interpreter:
       runId: RunId,
       attempt: Attempt,
       path: Path
-  ): ZIO[R & CheckpointStore, GraphError[E], O] =
+  ): ZIO[R & CheckpointStore, GraphError[E], Outcome[O]] =
     ZIO
       .foreachPar(Chunk.fromIterable(n.branches).zipWithIndex) { case (branch, i) =>
         run(branch, input, runId, attempt, path.fanOutBranch(n.id, i))
       }
-      .map(results => n.join(results))
+      .map { results =>
+        // A held branch is not a failure, so `foreachPar` does not interrupt its siblings: every
+        // branch finishes and its work is checkpointed, and the join waits for the whole fan-out.
+        val held = results.flatMap {
+          case Outcome.Held(at) => at
+          case Outcome.Done(_) => Chunk.empty
+        }
+        NonEmptyChunk.fromChunk(held) match
+          case Some(at) => Outcome.Held(at)
+          case None =>
+            Outcome.Done(n.join(results.collect { case Outcome.Done(value) => value: Any }))
+      }
 
   /**
    * Split out so the existential middle type `M` is bound by the method's own type parameter rather
@@ -139,10 +174,11 @@ object Interpreter:
       runId: RunId,
       attempt: Attempt,
       path: Path
-  ): ZIO[R & CheckpointStore, GraphError[E], O] =
-    run(n.left, input, runId, attempt, path.seqLeft(n.id)).flatMap(mid =>
-      run(n.right, mid, runId, attempt, path.seqRight(n.id))
-    )
+  ): ZIO[R & CheckpointStore, GraphError[E], Outcome[O]] =
+    run(n.left, input, runId, attempt, path.seqLeft(n.id)).flatMap {
+      case Outcome.Done(mid) => run(n.right, mid, runId, attempt, path.seqRight(n.id))
+      case Outcome.Held(at) => ZIO.succeed(Outcome.Held(at))
+    }
 
   private def effect[R, E, I, O](
       n: Node.Effect[R, E, I, O],
@@ -260,14 +296,16 @@ object Interpreter:
       runId: RunId,
       attempt: Attempt,
       path: Path
-  ): ZIO[R & CheckpointStore, GraphError[E], O] =
-    for
-      output <- run(n.inner, input, runId, attempt, path.underOwner(n.id))
-      verdict <- checkedJudge(n, output, runId, attempt, path)
-      result <-
-        if verdict then ZIO.succeed(output)
-        else ZIO.fail(GraphError.VerificationFailed(n.id, "judge rejected the output"))
-    yield result
+  ): ZIO[R & CheckpointStore, GraphError[E], Outcome[O]] =
+    run(n.inner, input, runId, attempt, path.underOwner(n.id)).flatMap {
+      case Outcome.Done(output) =>
+        checkedJudge(n, output, runId, attempt, path).flatMap { verdict =>
+          if verdict then ZIO.succeed(Outcome.Done(output))
+          else ZIO.fail(GraphError.VerificationFailed(n.id, "judge rejected the output"))
+        }
+      // Held: no judge runs. The inner's output is not yet allowed to count as an output.
+      case Outcome.Held(at) => ZIO.succeed(Outcome.Held(at))
+    }
 
   /**
    * The judge's verdict, checkpointed under a path-qualified derived id so a resumed run does not
@@ -370,23 +408,26 @@ object Interpreter:
       runId: RunId,
       attempt: Attempt,
       path: Path
-  ): ZIO[R & CheckpointStore, GraphError[E], O] =
-    for
-      output <- run(n.body, (input, feedback), runId, attempt, path.underOwner(n.id))
-      verdict <- checkedAccept(n, output, runId, attempt, path)
-      result <-
-        if verdict then ZIO.succeed(output)
-        else if attempt.next.value >= n.max then ZIO.fail(GraphError.Exhausted(n.id, n.max))
-        else
-          iterate(
-            n,
-            input,
-            Some(Node.Loop.Feedback(s"attempt ${attempt.value} rejected")),
-            runId,
-            attempt.next,
-            path
-          )
-    yield result
+  ): ZIO[R & CheckpointStore, GraphError[E], Outcome[O]] =
+    run(n.body, (input, feedback), runId, attempt, path.underOwner(n.id)).flatMap {
+      case Outcome.Done(output) =>
+        checkedAccept(n, output, runId, attempt, path).flatMap { verdict =>
+          if verdict then ZIO.succeed(Outcome.Done(output))
+          else if attempt.next.value >= n.max then ZIO.fail(GraphError.Exhausted(n.id, n.max))
+          else
+            iterate(
+              n,
+              input,
+              Some(Node.Loop.Feedback(s"attempt ${attempt.value} rejected")),
+              runId,
+              attempt.next,
+              path
+            )
+        }
+      // Held: no `accept` runs and the attempt does not advance, so a resume recomputes this same
+      // attempt, replays the body, and carries on from the hold.
+      case Outcome.Held(at) => ZIO.succeed(Outcome.Held(at))
+    }
 
   private def checkedAccept[R, E, I, O](
       n: Node.Loop[R, E, I, O],
