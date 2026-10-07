@@ -336,12 +336,14 @@ object RunBindingContract:
             )
             bindingBefore <- store.runBinding(run)
             historyBefore <- store.rebindHistory(run)
-            wrongText <- store.rebindRun(run, b("fp-a"), b("fp-x"), None, t1)
+            wrongText <- store.rebindRun(run, bv("fp-a", "claims", "3"), b("fp-x"), None, t1)
+            noVersion <- store.rebindRun(run, b("fp-b"), b("fp-x"), None, t1)
             wrongVersion <- store.rebindRun(run, bv("fp-b", "claims", "9"), b("fp-x"), None, t1)
             bindingAfter <- store.runBinding(run)
             historyAfter <- store.rebindHistory(run)
           yield assertTrue(
             wrongText == Rebind.Stale(Some(bv("fp-b", "claims", "3"))),
+            noVersion == Rebind.Stale(Some(bv("fp-b", "claims", "3"))),
             wrongVersion == Rebind.Stale(Some(bv("fp-b", "claims", "3"))),
             bindingAfter == bindingBefore,
             historyAfter == historyBefore
