@@ -828,7 +828,7 @@ Recorded at the code that would change, not just here.
   `PostgresRunBindingSpec` (8), `GraphVersionSpec` (5), and by breaking the code
   41 ways, 40 caught and one not (the lock removed from `rebindRun`, above), then
   five more on `rebindRun`'s compare (text only, version only, `IS NOT DISTINCT
-  FROM` as `=`, and the two first in the in-memory store), all caught; the
+  FROM` as `=`; text only and version only again in the in-memory store), all caught; the
   version-only one passed the stale test as it was first written, which is why
   that test now has a right-version, wrong-text case: 8
   in the in-memory store, 7 in the Postgres store, 5 in `Interpreter` (the
