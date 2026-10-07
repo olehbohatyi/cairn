@@ -44,30 +44,42 @@ object Interpreter:
 
   /**
    * Binds the run to the graph before any node runs, so a graph that is not the run's own is
-   * refused having executed and billed nothing. `Fresh` proceeds without comparing: the text just
-   * written is the current one. `Existing` compares the stored text with the current graph.
-   * `Orphaned` is refused.
+   * refused having executed and billed nothing. `Fresh` proceeds without comparing: what was just
+   * written is the current binding. `Existing` compares the version first, as the caller's explicit
+   * statement, then the structure; the structure comparison is always worked out and always
+   * attached when the version differs, so an operator sees both. `Orphaned` is refused.
    */
   private def bind(
       node: Node[?, ?, ?, ?],
       runId: RunId
   ): ZIO[CheckpointStore, GraphError[Nothing], Unit] =
-    val current = Fingerprint.of(node)
-    ZIO.serviceWithZIO[CheckpointStore] { store =>
-      store
-        .bindRun(runId, current.text)
-        .mapError(GraphError.StoreFailed(node.id, _))
-        .flatMap {
-          case Binding.Fresh => ZIO.unit
-          case Binding.Existing(stored) =>
-            Fingerprint.compare(stored, current) match
+    val fingerprint = Fingerprint.of(node)
+    for
+      version <- GraphVersion.ref.get
+      current = Bound(fingerprint.text, version)
+      store <- ZIO.service[CheckpointStore]
+      binding <- store.bindRun(runId, current).mapError(GraphError.StoreFailed(node.id, _))
+      _ <- binding match
+        case Binding.Fresh => ZIO.unit
+        case Binding.Existing(stored) =>
+          val structure = Fingerprint.compare(stored.fingerprint, fingerprint)
+          if stored.version != current.version then
+            refuse(
+              node,
+              StoreError.VersionMismatch(runId, stored.version, current.version, structure)
+            )
+          else
+            structure match
               case Fingerprint.Comparison.Same => ZIO.unit
-              case other =>
-                ZIO.fail(GraphError.StoreFailed(node.id, StoreError.GraphMismatch(runId, other)))
-          case Binding.Orphaned =>
-            ZIO.fail(GraphError.StoreFailed(node.id, StoreError.BindingMissing(runId)))
-        }
-    }
+              case other => refuse(node, StoreError.GraphMismatch(runId, other))
+        case Binding.Orphaned => refuse(node, StoreError.BindingMissing(runId))
+    yield ()
+
+  private def refuse(
+      node: Node[?, ?, ?, ?],
+      error: StoreError
+  ): IO[GraphError[Nothing], Nothing] =
+    ZIO.fail(GraphError.StoreFailed(node.id, error))
 
   private def run[R, E, I, O](
       node: Node[R, E, I, O],

@@ -54,26 +54,66 @@ final class InMemoryStore(state: Ref[InMemoryStore.State]) extends CheckpointSto
 
   def delete(runId: RunId): IO[StoreError, Unit] =
     state.update { s =>
+      // The rebind audit rows stay: see `CheckpointStore.rebindHistory`.
       State(
         s.checkpoints.filterNot { case (k, _) => k.runId == runId },
         s.attempts.filterNot(_.runId == runId),
-        s.bindings - runId
+        s.bindings - runId,
+        s.rebinds
       )
     }
 
-  def bindRun(runId: RunId, fingerprint: String): IO[StoreError, Binding] =
+  def bindRun(runId: RunId, offer: Bound): IO[StoreError, Binding] =
     state.modify { s =>
       s.bindings.get(runId) match
         case Some(bound) => (Binding.Existing(bound), s)
         case None =>
-          val hasRun =
-            s.checkpoints.keys.exists(_.runId == runId) || s.attempts.exists(_.runId == runId)
-          if hasRun then (Binding.Orphaned, s)
-          else (Binding.Fresh, s.copy(bindings = s.bindings.updated(runId, fingerprint)))
+          if s.hasRun(runId) then (Binding.Orphaned, s)
+          else (Binding.Fresh, s.copy(bindings = s.bindings.updated(runId, offer)))
     }
 
-  def runBinding(runId: RunId): IO[StoreError, Option[String]] =
+  def runBinding(runId: RunId): IO[StoreError, Option[Bound]] =
     state.get.map(_.bindings.get(runId))
+
+  def rebindRun(
+      runId: RunId,
+      expected: Bound,
+      replacement: Bound,
+      reason: Option[String],
+      at: java.time.Instant
+  ): IO[StoreError, Rebind] =
+    state.modify { s =>
+      s.bindings.get(runId) match
+        case Some(current) if current == expected =>
+          val record =
+            RebindRecord(runId, RebindKind.Rebind, Some(expected), replacement, reason, at)
+          (
+            Rebind.Rebound,
+            s.copy(bindings = s.bindings.updated(runId, replacement), rebinds = s.rebinds :+ record)
+          )
+        case other => (Rebind.Stale(other), s)
+    }
+
+  def adoptOrphan(
+      runId: RunId,
+      replacement: Bound,
+      reason: String,
+      at: java.time.Instant
+  ): IO[StoreError, Adoption] =
+    state.modify { s =>
+      s.bindings.get(runId) match
+        case Some(bound) => (Adoption.NotOrphaned(Some(bound)), s)
+        case None if !s.hasRun(runId) => (Adoption.NotOrphaned(None), s)
+        case None =>
+          val record = RebindRecord(runId, RebindKind.Adopt, None, replacement, Some(reason), at)
+          (
+            Adoption.Adopted,
+            s.copy(bindings = s.bindings.updated(runId, replacement), rebinds = s.rebinds :+ record)
+          )
+    }
+
+  def rebindHistory(runId: RunId): IO[StoreError, Chunk[RebindRecord]] =
+    state.get.map(_.rebinds.filter(_.runId == runId))
 
   def recordAttempt(record: AttemptRecord): IO[StoreError, Unit] =
     state.update(s => s.copy(attempts = s.attempts :+ record))
@@ -93,11 +133,14 @@ object InMemoryStore:
   final private[store] case class State(
       checkpoints: Map[Key, Checkpoint],
       attempts: Chunk[AttemptRecord],
-      bindings: Map[RunId, String]
-  )
+      bindings: Map[RunId, Bound],
+      rebinds: Chunk[RebindRecord]
+  ):
+    def hasRun(runId: RunId): Boolean =
+      checkpoints.keys.exists(_.runId == runId) || attempts.exists(_.runId == runId)
 
   private[store] object State:
-    val empty: State = State(Map.empty, Chunk.empty, Map.empty)
+    val empty: State = State(Map.empty, Chunk.empty, Map.empty, Chunk.empty)
 
   /**
    * Returns `CheckpointStore`, not `InMemoryStore` - deliberately unchanged from before this turn's

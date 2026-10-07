@@ -114,33 +114,131 @@ final class PostgresStore private (ds: DataSource) extends CheckpointStore:
    * Concurrent checkpoint commits do not take the lock: a commit overlapping the first bind is
    * either before it (`Orphaned`) or after it (`Fresh`), and both are valid.
    */
-  def bindRun(runId: RunId, fingerprint: String): IO[StoreError, Binding] =
+  def bindRun(runId: RunId, offer: Bound): IO[StoreError, Binding] =
     transaction { conn =>
       lockRun(conn, runId)
       val inserted = Using.resource(conn.prepareStatement(BindRun)) { ps =>
         ps.setString(1, runId.value)
-        ps.setString(2, fingerprint)
-        ps.setString(3, runId.value)
-        ps.setString(4, runId.value)
+        ps.setString(2, offer.fingerprint)
+        setOptString(ps, 3, offer.version.map(_.name))
+        setOptString(ps, 4, offer.version.map(_.version))
+        ps.setString(5, runId.value)
+        ps.setString(6, runId.value)
         ps.executeUpdate()
       }
-      if inserted == 1 then Binding.Fresh
-      else
-        Using.resource(conn.prepareStatement(SelectBinding)) { ps =>
-          ps.setString(1, runId.value)
-          Using.resource(ps.executeQuery()) { rs =>
-            if rs.next() then Binding.Existing(rs.getString(1)) else Binding.Orphaned
-          }
-        }
-    }
+      if inserted == 1 then Right(Binding.Fresh)
+      else selectBinding(conn, runId).map(_.fold(Binding.Orphaned)(Binding.Existing(_)))
+    }.flatMap(ZIO.fromEither(_))
 
-  def runBinding(runId: RunId): IO[StoreError, Option[String]] =
-    io { conn =>
-      Using.resource(conn.prepareStatement(SelectBinding)) { ps =>
-        ps.setString(1, runId.value)
-        Using.resource(ps.executeQuery())(rs => if rs.next() then Some(rs.getString(1)) else None)
+  def runBinding(runId: RunId): IO[StoreError, Option[Bound]] =
+    io(conn => selectBinding(conn, runId))().flatMap(ZIO.fromEither(_))
+
+  /**
+   * One transaction: an `UPDATE` that matches only if the binding is exactly `expected` (text and
+   * version, nulls compared as equal), and, if it matched, the audit row. Its update count is the
+   * answer. A stale expectation matches nothing, writes nothing, and reads back what the binding
+   * is.
+   *
+   * Takes the same per-run lock as bind and delete. Measured against real Postgres without it, 5000
+   * races each of rebind against delete, against a bind and against another rebind showed no
+   * anomaly, and neither did a rebind against `Interpreter.run` (3000 races), so for those the lock
+   * is unproven and is kept for consistency with the one race that did go wrong (see
+   * `adoptOrphan`).
+   */
+  def rebindRun(
+      runId: RunId,
+      expected: Bound,
+      replacement: Bound,
+      reason: Option[String],
+      at: Instant
+  ): IO[StoreError, Rebind] =
+    transaction { conn =>
+      lockRun(conn, runId)
+      val updated = Using.resource(conn.prepareStatement(RebindUpdate)) { ps =>
+        ps.setString(1, replacement.fingerprint)
+        setOptString(ps, 2, replacement.version.map(_.name))
+        setOptString(ps, 3, replacement.version.map(_.version))
+        ps.setString(4, runId.value)
+        ps.setString(5, expected.fingerprint)
+        setOptString(ps, 6, expected.version.map(_.name))
+        setOptString(ps, 7, expected.version.map(_.version))
+        ps.executeUpdate()
       }
-    }()
+      if updated == 1 then
+        insertRebindRecord(
+          conn,
+          RebindRecord(runId, RebindKind.Rebind, Some(expected), replacement, reason, at)
+        )
+        Right(Rebind.Rebound)
+      else selectBinding(conn, runId).map(Rebind.Stale(_))
+    }.flatMap(ZIO.fromEither(_))
+
+  /**
+   * One transaction: an insert that takes effect only for a run that has a checkpoint or an attempt
+   * and no binding, and, if it did, the audit row. Not a case of `rebindRun`: it binds over
+   * checkpoints the graph may not have written, so it has its own method and a required reason.
+   *
+   * Takes the per-run lock, and needs it: without it, 223 of 5000 adopt-versus-delete races against
+   * real Postgres ended with a binding and no checkpoints, a state neither serial order produces.
+   * The insert saw the checkpoint in its snapshot while the delete's `DELETE FROM cairn_run` ran
+   * before the insert was visible to it, so the delete left behind the binding the adopt then
+   * wrote. With the lock, 0 of 5000 did.
+   */
+  def adoptOrphan(
+      runId: RunId,
+      replacement: Bound,
+      reason: String,
+      at: Instant
+  ): IO[StoreError, Adoption] =
+    transaction { conn =>
+      lockRun(conn, runId)
+      val inserted = Using.resource(conn.prepareStatement(AdoptInsert)) { ps =>
+        ps.setString(1, runId.value)
+        ps.setString(2, replacement.fingerprint)
+        setOptString(ps, 3, replacement.version.map(_.name))
+        setOptString(ps, 4, replacement.version.map(_.version))
+        ps.setString(5, runId.value)
+        ps.setString(6, runId.value)
+        ps.executeUpdate()
+      }
+      if inserted == 1 then
+        insertRebindRecord(
+          conn,
+          RebindRecord(runId, RebindKind.Adopt, None, replacement, Some(reason), at)
+        )
+        Right(Adoption.Adopted)
+      else selectBinding(conn, runId).map(Adoption.NotOrphaned(_))
+    }.flatMap(ZIO.fromEither(_))
+
+  def rebindHistory(runId: RunId): IO[StoreError, Chunk[RebindRecord]] =
+    io { conn =>
+      Using.resource(conn.prepareStatement(SelectRebinds)) { ps =>
+        ps.setString(1, runId.value)
+        Using.resource(ps.executeQuery()) { rs =>
+          val rows = Chunk.newBuilder[Either[StoreError, RebindRecord]]
+          while rs.next() do
+            rows += (for
+              old <- boundOf(rs, "old_fingerprint", "old_graph_name", "old_graph_version")
+              replacement <- boundOf(rs, "new_fingerprint", "new_graph_name", "new_graph_version")
+                .flatMap(
+                  _.toRight(StoreError.Backend("a rebind row has no new fingerprint"))
+                )
+            yield RebindRecord(
+              runId,
+              RebindKind.valueOf(rs.getString("kind")),
+              old,
+              replacement,
+              Option(rs.getString("reason")),
+              rs.getObject("rebound_at", classOf[OffsetDateTime]).toInstant
+            ))
+          rows.result()
+        }
+      }
+    }().flatMap(rows =>
+      ZIO.fromEither(rows.foldLeft[Either[StoreError, Chunk[RebindRecord]]](Right(Chunk.empty)) {
+        (acc, row) => acc.flatMap(done => row.map(done :+ _))
+      })
+    )
 
   def recordAttempt(record: AttemptRecord): IO[StoreError, Unit] =
     io { conn =>
@@ -335,8 +433,12 @@ object PostgresStore:
    * 3: run bindings (`cairn_run`). A database written under 2 has runs with checkpoints and no
    * binding, which `bindRun` reports as `Orphaned`, so it is rejected at startup and not left to
    * fail on its first run.
+   *
+   * 4: graph versions and the rebind audit. `cairn_run` gained `graph_name` and `graph_version`,
+   * which `CREATE TABLE IF NOT EXISTS` cannot add to a table that already exists, and
+   * `cairn_run_rebind` was added; a database written under 3 is rejected at startup.
    */
-  private[postgres] val SchemaVersion = 3
+  private[postgres] val SchemaVersion = 4
 
   /** What `migrate` does, given what it found. Pure, so the whole table is testable offline. */
   private[postgres] enum Migration:
@@ -390,10 +492,28 @@ object PostgresStore:
       |)""".stripMargin,
     "CREATE INDEX IF NOT EXISTS cairn_attempt_run ON cairn_attempt (run_id)",
     """CREATE TABLE IF NOT EXISTS cairn_run (
-      |  run_id      TEXT        PRIMARY KEY,
-      |  fingerprint TEXT        NOT NULL,
-      |  bound_at    TIMESTAMPTZ NOT NULL
-      |)""".stripMargin
+      |  run_id        TEXT        PRIMARY KEY,
+      |  fingerprint   TEXT        NOT NULL,
+      |  graph_name    TEXT,
+      |  graph_version TEXT,
+      |  bound_at      TIMESTAMPTZ NOT NULL,
+      |  CHECK ((graph_name IS NULL) = (graph_version IS NULL))
+      |)""".stripMargin,
+    // No foreign key to cairn_run, and `delete` does not touch it: the audit outlives the run.
+    """CREATE TABLE IF NOT EXISTS cairn_run_rebind (
+      |  id                BIGSERIAL   PRIMARY KEY,
+      |  run_id            TEXT        NOT NULL,
+      |  kind              TEXT        NOT NULL,
+      |  old_fingerprint   TEXT,
+      |  old_graph_name    TEXT,
+      |  old_graph_version TEXT,
+      |  new_fingerprint   TEXT        NOT NULL,
+      |  new_graph_name    TEXT,
+      |  new_graph_version TEXT,
+      |  reason            TEXT,
+      |  rebound_at        TIMESTAMPTZ NOT NULL
+      |)""".stripMargin,
+    "CREATE INDEX IF NOT EXISTS cairn_run_rebind_run ON cairn_run_rebind (run_id)"
   )
 
   private val Columns =
@@ -423,12 +543,36 @@ object PostgresStore:
       "AND cost_micros IS NOT NULL AND currency IS NOT NULL"
 
   private val BindRun =
-    "INSERT INTO cairn_run (run_id, fingerprint, bound_at) SELECT ?, ?, now() " +
+    "INSERT INTO cairn_run (run_id, fingerprint, graph_name, graph_version, bound_at) " +
+      "SELECT ?, ?, ?, ?, now() " +
       "WHERE NOT EXISTS (SELECT 1 FROM cairn_checkpoint WHERE run_id = ?) " +
       "AND NOT EXISTS (SELECT 1 FROM cairn_attempt WHERE run_id = ?) " +
       "ON CONFLICT (run_id) DO NOTHING"
 
-  private val SelectBinding = "SELECT fingerprint FROM cairn_run WHERE run_id = ?"
+  private val AdoptInsert =
+    "INSERT INTO cairn_run (run_id, fingerprint, graph_name, graph_version, bound_at) " +
+      "SELECT ?, ?, ?, ?, now() " +
+      "WHERE (EXISTS (SELECT 1 FROM cairn_checkpoint WHERE run_id = ?) " +
+      "OR EXISTS (SELECT 1 FROM cairn_attempt WHERE run_id = ?)) " +
+      "ON CONFLICT (run_id) DO NOTHING"
+
+  private val RebindUpdate =
+    "UPDATE cairn_run SET fingerprint = ?, graph_name = ?, graph_version = ? " +
+      "WHERE run_id = ? AND fingerprint = ? " +
+      "AND graph_name IS NOT DISTINCT FROM ? AND graph_version IS NOT DISTINCT FROM ?"
+
+  private val SelectBinding =
+    "SELECT fingerprint, graph_name, graph_version FROM cairn_run WHERE run_id = ?"
+
+  private val InsertRebind =
+    "INSERT INTO cairn_run_rebind (run_id, kind, old_fingerprint, old_graph_name, " +
+      "old_graph_version, new_fingerprint, new_graph_name, new_graph_version, reason, rebound_at) " +
+      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+
+  private val SelectRebinds =
+    "SELECT kind, old_fingerprint, old_graph_name, old_graph_version, new_fingerprint, " +
+      "new_graph_name, new_graph_version, reason, rebound_at FROM cairn_run_rebind " +
+      "WHERE run_id = ? ORDER BY id"
 
   private val SelectAttempts =
     "SELECT run_id, node_id, attempt, outcome, cost_micros, currency, input_tokens, " +
@@ -496,6 +640,54 @@ object PostgresStore:
       ps.setInt(1, RunLockClass)
       ps.setString(2, runId.value)
       Using.resource(ps.executeQuery())(_.next())
+      ()
+    }
+
+  private def selectBinding(conn: Connection, runId: RunId): Either[StoreError, Option[Bound]] =
+    Using.resource(conn.prepareStatement(SelectBinding)) { ps =>
+      ps.setString(1, runId.value)
+      Using.resource(ps.executeQuery())(rs =>
+        if rs.next() then boundOf(rs, "fingerprint", "graph_name", "graph_version")
+        else Right(None)
+      )
+    }
+
+  /**
+   * A bound value from three columns; the first being null means no value at all. A stored version
+   * that no longer passes `GraphVersion.of` is a corrupt row, reported as a `Backend` error and not
+   * thrown.
+   */
+  private def boundOf(
+      rs: ResultSet,
+      fingerprint: String,
+      name: String,
+      version: String
+  ): Either[StoreError, Option[Bound]] =
+    Option(rs.getString(fingerprint)) match
+      case None => Right(None)
+      case Some(text) =>
+        (Option(rs.getString(name)), Option(rs.getString(version))) match
+          case (Some(n), Some(v)) =>
+            GraphVersion
+              .of(n, v)
+              .left
+              .map(why => StoreError.Backend(s"a stored graph version is invalid: $why"))
+              .map(gv => Some(Bound(text, Some(gv))))
+          case _ => Right(Some(Bound(text, None)))
+
+  private def insertRebindRecord(conn: Connection, record: RebindRecord): Unit =
+    Using.resource(conn.prepareStatement(InsertRebind)) { ps =>
+      ps.setString(1, record.runId.value)
+      ps.setString(2, record.kind.toString)
+      setOptString(ps, 3, record.old.map(_.fingerprint))
+      setOptString(ps, 4, record.old.flatMap(_.version).map(_.name))
+      setOptString(ps, 5, record.old.flatMap(_.version).map(_.version))
+      ps.setString(6, record.replacement.fingerprint)
+      setOptString(ps, 7, record.replacement.version.map(_.name))
+      setOptString(ps, 8, record.replacement.version.map(_.version))
+      setOptString(ps, 9, record.reason)
+      ps.setObject(10, toOffset(record.at))
+      ps.executeUpdate()
       ()
     }
 

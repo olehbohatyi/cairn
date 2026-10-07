@@ -43,6 +43,32 @@ object GraphBindingSpec extends ZIOSpecDefault:
   private def runIn(store: CheckpointStore, graph: Graph, run: String) =
     Interpreter.run(graph, 1, RunId(run)).provideEnvironment(ZEnvironment(store)).either
 
+  private def v(name: String, version: String): GraphVersion =
+    GraphVersion.of(name, version).toOption.get
+
+  private def runVersioned(
+      store: CheckpointStore,
+      graph: Graph,
+      run: String,
+      version: Option[GraphVersion]
+  ) =
+    val effect = runIn(store, graph, run)
+    version.fold(effect)(GraphVersion.within(_)(effect))
+
+  private def versionMismatch(
+      run: String,
+      root: String,
+      stored: Option[GraphVersion],
+      supplied: Option[GraphVersion],
+      structure: Fingerprint.Comparison
+  ) =
+    Left(
+      GraphError.StoreFailed(
+        NodeId(root),
+        StoreError.VersionMismatch(RunId(run), stored, supplied, structure)
+      )
+    )
+
   private def mismatch(run: String, root: String, comparison: Fingerprint.Comparison) =
     Left(GraphError.StoreFailed(NodeId(root), StoreError.GraphMismatch(RunId(run), comparison)))
 
@@ -64,7 +90,7 @@ object GraphBindingSpec extends ZIOSpecDefault:
       yield assertTrue(
         first == Right(4),
         second == Right(4),
-        bound == Some(Fingerprint.of(graph).text),
+        bound == Some(Bound(Fingerprint.of(graph).text, None)),
         ranA == 1,
         ranB == 1
       )
@@ -202,7 +228,10 @@ object GraphBindingSpec extends ZIOSpecDefault:
         calls <- Ref.make(0)
         store <- InMemoryStore.make
         _ <- store
-          .bindRun(RunId("r"), "cairn-graph-fingerprint 2\n[\"a\"]\teffect\t\"int\"\textra\n")
+          .bindRun(
+            RunId("r"),
+            Bound("cairn-graph-fingerprint 2\n[\"a\"]\teffect\t\"int\"\textra\n", None)
+          )
         result <- runIn(store, counted("a", calls), "r")
         ran <- calls.get
       yield assertTrue(
@@ -214,7 +243,7 @@ object GraphBindingSpec extends ZIOSpecDefault:
       for
         calls <- Ref.make(0)
         store <- InMemoryStore.make
-        _ <- store.bindRun(RunId("r"), "garbage")
+        _ <- store.bindRun(RunId("r"), Bound("garbage", None))
         result <- runIn(store, counted("a", calls), "r")
         ran <- calls.get
       yield assertTrue(
@@ -262,5 +291,326 @@ object GraphBindingSpec extends ZIOSpecDefault:
           "r"
         )
       yield assertTrue(first == Right(2), second == Right(4))
+    },
+    // ---- versions: compared first, with the structure always worked out and attached ----
+    test("the same version on both runs resumes") {
+      for
+        calls <- Ref.make(0)
+        store <- InMemoryStore.make
+        graph = counted("a", calls)
+        first <- runVersioned(store, graph, "r", Some(v("claims", "3")))
+        second <- runVersioned(store, graph, "r", Some(v("claims", "3")))
+        ran <- calls.get
+      yield assertTrue(first == Right(2), second == Right(2), ran == 1)
+    },
+    test(
+      "another version with the same structure is refused, and the error says the structure is unchanged"
+    ) {
+      for
+        calls <- Ref.make(0)
+        store <- InMemoryStore.make
+        _ <- runVersioned(store, counted("a", calls), "r", Some(v("claims", "3")))
+        second <- runVersioned(store, counted("a", calls), "r", Some(v("claims", "4")))
+        ran <- calls.get
+      yield assertTrue(
+        second == versionMismatch(
+          "r",
+          "a",
+          Some(v("claims", "3")),
+          Some(v("claims", "4")),
+          Fingerprint.Comparison.Same
+        ),
+        ran == 1,
+        second.left.exists {
+          case GraphError.StoreFailed(_, e) => e.describe.contains("structure unchanged")
+          case _ => false
+        }
+      )
+    },
+    test("the same version with another structure is a GraphMismatch, not a VersionMismatch") {
+      for
+        calls <- Ref.make(0)
+        store <- InMemoryStore.make
+        _ <- runVersioned(
+          store,
+          seq("s", counted("a", calls), counted("b", calls)),
+          "r",
+          Some(v("claims", "3"))
+        )
+        second <- runVersioned(
+          store,
+          seq("s", counted("a", calls), counted("b2", calls)),
+          "r",
+          Some(v("claims", "3"))
+        )
+      yield assertTrue(
+        second == mismatch(
+          "r",
+          "s",
+          different(
+            Fingerprint.Difference.Missing("[\"s#1\",\"b\"]"),
+            Fingerprint.Difference.Extra("[\"s#1\",\"b2\"]")
+          )
+        )
+      )
+    },
+    test(
+      "another version and another structure: the VersionMismatch carries the structural difference"
+    ) {
+      for
+        calls <- Ref.make(0)
+        store <- InMemoryStore.make
+        _ <- runVersioned(
+          store,
+          seq("s", counted("a", calls), counted("b", calls)),
+          "r",
+          Some(v("claims", "3"))
+        )
+        second <- runVersioned(
+          store,
+          seq("s", counted("a", calls), counted("b2", calls)),
+          "r",
+          Some(v("claims", "4"))
+        )
+      yield assertTrue(
+        second == versionMismatch(
+          "r",
+          "s",
+          Some(v("claims", "3")),
+          Some(v("claims", "4")),
+          different(
+            Fingerprint.Difference.Missing("[\"s#1\",\"b\"]"),
+            Fingerprint.Difference.Extra("[\"s#1\",\"b2\"]")
+          )
+        )
+      )
+    },
+    test("another name with the same version string is refused") {
+      for
+        calls <- Ref.make(0)
+        store <- InMemoryStore.make
+        _ <- runVersioned(store, counted("a", calls), "r", Some(v("claims", "3")))
+        second <- runVersioned(store, counted("a", calls), "r", Some(v("fraud", "3")))
+      yield assertTrue(
+        second == versionMismatch(
+          "r",
+          "a",
+          Some(v("claims", "3")),
+          Some(v("fraud", "3")),
+          Fingerprint.Comparison.Same
+        )
+      )
+    },
+    test("a run bound with a version is refused when none is given, and the reverse") {
+      for
+        calls <- Ref.make(0)
+        store <- InMemoryStore.make
+        _ <- runVersioned(store, counted("a", calls), "with", Some(v("claims", "3")))
+        omitted <- runVersioned(store, counted("a", calls), "with", None)
+        _ <- runVersioned(store, counted("a", calls), "without", None)
+        supplied <- runVersioned(store, counted("a", calls), "without", Some(v("claims", "3")))
+      yield assertTrue(
+        omitted == versionMismatch(
+          "with",
+          "a",
+          Some(v("claims", "3")),
+          None,
+          Fingerprint.Comparison.Same
+        ),
+        supplied == versionMismatch(
+          "without",
+          "a",
+          None,
+          Some(v("claims", "3")),
+          Fingerprint.Comparison.Same
+        )
+      )
+    },
+    test(
+      "the closure-only change the fingerprint cannot see is refused once the caller bumps the version"
+    ) {
+      val plusOne =
+        Node.Effect[Any, Nothing, Int, Int](NodeId("a"), i => ZIO.succeed(i + 5), intSchema)
+      for
+        ran <- Ref.make(0)
+        times500 = Node.Effect[Any, Nothing, Int, Int](
+          NodeId("a"),
+          i => ran.update(_ + 1).as(i * 500),
+          intSchema
+        )
+        store <- InMemoryStore.make
+        _ <- runVersioned(store, plusOne, "r", Some(v("claims", "1")))
+        unbumped <- runVersioned(store, times500, "r", Some(v("claims", "1")))
+        bumped <- runVersioned(store, times500, "r", Some(v("claims", "2")))
+        ranBody <- ran.get
+      yield assertTrue(
+        unbumped == Right(6),
+        bumped.left.exists {
+          case GraphError.StoreFailed(_, _: StoreError.VersionMismatch) => true
+          case _ => false
+        },
+        ranBody == 0
+      )
+    },
+    // ---- GraphBinding: the sanctioned way past the guard ----
+    test(
+      "rebind to a graph with a new node reports the structure it overrode, then the run resumes"
+    ) {
+      for
+        x <- Ref.make(0)
+        y <- Ref.make(0)
+        z <- Ref.make(0)
+        store <- InMemoryStore.make
+        two = fan("f", Seq(counted("x", x), counted("y", y)))
+        three = fan("f", Seq(counted("x", x), counted("y", y), counted("z", z)))
+        _ <- runIn(store, two, "r")
+        expected = Bound(Fingerprint.of(two).text, None)
+        refused <- runIn(store, three, "r")
+        rebound <- GraphBinding
+          .rebind(RunId("r"), three, expected, Some("added z"))
+          .provideEnvironment(ZEnvironment(store))
+        resumed <- runIn(store, three, "r")
+        oldGraph <- runIn(store, two, "r")
+        history <- store.rebindHistory(RunId("r"))
+        ranX <- x.get
+        ranY <- y.get
+        ranZ <- z.get
+      yield assertTrue(
+        refused.isLeft,
+        rebound == GraphBinding.RebindResult.Rebound(
+          Fingerprint.compare(expected.fingerprint, Fingerprint.of(three))
+        ),
+        rebound == GraphBinding.RebindResult.Rebound(
+          different(Fingerprint.Difference.Extra("[\"f#2\",\"z\"]"))
+        ),
+        resumed == Right(3),
+        // the committed branches are replayed, not run again; only the new one runs
+        ranX == 1,
+        ranY == 1,
+        ranZ == 1,
+        // the binding moved: the old graph is now the one refused
+        oldGraph.isLeft,
+        history.map(_.reason) == Chunk(Some("added z"))
+      )
+    },
+    test(
+      "a rebind that only moves the version overrides an unchanged structure, and records both versions"
+    ) {
+      for
+        calls <- Ref.make(0)
+        store <- InMemoryStore.make
+        graph = counted("a", calls)
+        _ <- runVersioned(store, graph, "r", Some(v("claims", "3")))
+        expected = Bound(Fingerprint.of(graph).text, Some(v("claims", "3")))
+        rebound <- GraphVersion
+          .within(v("claims", "4"))(GraphBinding.rebind(RunId("r"), graph, expected))
+          .provideEnvironment(ZEnvironment(store))
+        resumed <- runVersioned(store, graph, "r", Some(v("claims", "4")))
+        history <- store.rebindHistory(RunId("r"))
+        ran <- calls.get
+      yield assertTrue(
+        rebound == GraphBinding.RebindResult.Rebound(Fingerprint.Comparison.Same),
+        resumed == Right(2),
+        ran == 1,
+        history.map(r => (r.old.flatMap(_.version), r.replacement.version)) ==
+          Chunk((Some(v("claims", "3")), Some(v("claims", "4"))))
+      )
+    },
+    test("a stale rebind changes nothing: the new graph is still refused and no audit row exists") {
+      for
+        calls <- Ref.make(0)
+        store <- InMemoryStore.make
+        graph = counted("a", calls)
+        _ <- runIn(store, graph, "r")
+        wrong = Bound("not the bound text", None)
+        stale <- GraphBinding
+          .rebind(RunId("r"), counted("renamed", calls), wrong)
+          .provideEnvironment(ZEnvironment(store))
+        bound <- store.runBinding(RunId("r"))
+        history <- store.rebindHistory(RunId("r"))
+      yield assertTrue(
+        stale == GraphBinding.RebindResult.Stale(Some(Bound(Fingerprint.of(graph).text, None))),
+        bound == Some(Bound(Fingerprint.of(graph).text, None)),
+        history.isEmpty
+      )
+    },
+    test("adoptOrphan lets a run whose binding was lost proceed, with a reason on record") {
+      for
+        calls <- Ref.make(0)
+        store <- InMemoryStore.make
+        _ <- store.commit(
+          Checkpoint(
+            RunId("r"),
+            NodeId("a"),
+            Attempt.first,
+            intSchema.toDynamic(7),
+            None,
+            None,
+            java.time.Instant.EPOCH
+          )
+        )
+        refused <- runIn(store, counted("a", calls), "r")
+        adopted <- GraphBinding
+          .adoptOrphan(RunId("r"), counted("a", calls), "restored from backup without cairn_run")
+          .provideEnvironment(ZEnvironment(store))
+        resumed <- runIn(store, counted("a", calls), "r")
+        history <- store.rebindHistory(RunId("r"))
+        ran <- calls.get
+      yield assertTrue(
+        refused == Left(GraphError.StoreFailed(NodeId("a"), StoreError.BindingMissing(RunId("r")))),
+        adopted == Adoption.Adopted,
+        resumed == Right(7),
+        ran == 0,
+        history.map(r => (r.kind, r.reason)) ==
+          Chunk((RebindKind.Adopt, Some("restored from backup without cairn_run")))
+      )
+    },
+    test("describe renders a structure mismatch in words, 'structure unchanged' for Same") {
+      val run = RunId("r")
+      val unchanged =
+        StoreError.VersionMismatch(run, None, Some(v("claims", "3")), Fingerprint.Comparison.Same)
+      val differs = StoreError.GraphMismatch(
+        run,
+        different(Fingerprint.Difference.Extra("[\"f#2\",\"z\"]"))
+      )
+      assertTrue(
+        unchanged.describe == "run r: bound as no version, given claims@3; structure unchanged",
+        differs.describe.contains("structure differs in 1 place(s)"),
+        StoreError.BindingMissing(run).describe.contains("no binding")
+      )
+    },
+    test(
+      "a rebind racing Interpreter.run: the run goes first and runs, or is refused having run nothing"
+    ) {
+      // The run holds the old graph. Rebind first: the run sees the new binding and is refused with
+      // nothing run. Run first: it runs both nodes. Anything else is a half-applied step.
+      ZIO
+        .foreach(0 until 500) { i =>
+          val run = s"race-rebind-$i"
+          for
+            calls <- Ref.make(0)
+            store <- InMemoryStore.make
+            old = seq("s", counted("a", calls), counted("b", calls))
+            newer = seq("s", counted("a", calls), counted("c", calls))
+            oldBound = Bound(Fingerprint.of(old).text, None)
+            _ <- store.bindRun(RunId(run), oldBound)
+            raced <- runIn(store, old, run).zipPar(
+              GraphBinding
+                .rebind(RunId(run), newer, oldBound)
+                .provideEnvironment(ZEnvironment(store))
+            )
+            ran <- calls.get
+            bound <- store.runBinding(RunId(run))
+          yield
+            val (runResult, rebindResult) = raced
+            val refused = runResult.left.exists {
+              case GraphError.StoreFailed(_, _: StoreError.GraphMismatch) => true
+              case _ => false
+            }
+            rebindResult.isInstanceOf[GraphBinding.RebindResult.Rebound] &&
+            bound == Some(Bound(Fingerprint.of(newer).text, None)) &&
+            ((runResult == Right(4) && ran == 2) || (refused && ran == 0))
+        }
+        .map(all => assertTrue(all.forall(identity)))
     }
-  )
+  ) @@ TestAspect.withLiveClock

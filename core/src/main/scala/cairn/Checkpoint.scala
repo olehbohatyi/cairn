@@ -125,6 +125,52 @@ enum StoreError:
    */
   case BindingMissing(runId: RunId)
 
+  /**
+   * The version given to `Interpreter.run` is not the one the run was bound under: another name or
+   * another version, or a version where the run has none, or none where the run has one (omitting
+   * `GraphVersion.within` must not skip the check). Raised before any node runs. `structure` is
+   * what `Fingerprint.compare` found and may be `Same`: a closure-only change that the caller
+   * marked with a new version has an unchanged structure, and [[describe]] says so in words.
+   */
+  case VersionMismatch(
+      runId: RunId,
+      stored: Option[GraphVersion],
+      supplied: Option[GraphVersion],
+      structure: Fingerprint.Comparison
+  )
+
+  /** A one-line rendering for an operator. The structure is spelled out, `Same` included. */
+  def describe: String = this match
+    case StoreError.GraphMismatch(runId, comparison) =>
+      s"run ${runId.value}: the graph's structure differs from the one it was bound to: " +
+        StoreError.renderStructure(comparison)
+    case StoreError.VersionMismatch(runId, stored, supplied, structure) =>
+      s"run ${runId.value}: bound as ${StoreError.renderVersion(stored)}, given " +
+        s"${StoreError.renderVersion(supplied)}; ${StoreError.renderStructure(structure)}"
+    case StoreError.BindingMissing(runId) =>
+      s"run ${runId.value} has checkpoints but no binding to a graph"
+    case other => other.toString
+
+object StoreError:
+  private[cairn] def renderVersion(version: Option[GraphVersion]): String =
+    version.fold("no version")(v => s"${v.name}@${v.version}")
+
+  private[cairn] def renderStructure(comparison: Fingerprint.Comparison): String =
+    comparison match
+      case Fingerprint.Comparison.Same => "structure unchanged"
+      case Fingerprint.Comparison.FormatChanged(stored, current) =>
+        s"fingerprint format $stored, this build writes $current"
+      case Fingerprint.Comparison.Unreadable(reason) => s"stored fingerprint unreadable ($reason)"
+      case Fingerprint.Comparison.Different(shown, hidden) =>
+        val first = shown.headOption.fold("")(d => s", first: $d")
+        s"structure differs in ${shown.size + hidden} place(s)$first"
+
+/**
+ * What a run is bound to: the graph's structural [[Fingerprint]] text and, if the caller supplied
+ * one, its [[GraphVersion]].
+ */
+final case class Bound(fingerprint: String, version: Option[GraphVersion])
+
 /**
  * What binding a run to a graph found, decided in one atomic step by the store.
  */
@@ -132,8 +178,8 @@ enum Binding:
   /** The run had no binding and no checkpoint or attempt record: it is now bound to the offer. */
   case Fresh
 
-  /** The run was already bound. `fingerprint` is the text bound by whoever bound it first. */
-  case Existing(fingerprint: String)
+  /** The run was already bound. `bound` is what whoever bound it first bound it to. */
+  case Existing(bound: Bound)
 
   /**
    * The run has checkpoints or attempt records but no binding, so there is nothing to compare the
@@ -142,11 +188,49 @@ enum Binding:
    */
   case Orphaned
 
+/** The outcome of a compare-and-swap of a run's binding. */
+enum Rebind:
+  /**
+   * The binding was what the caller expected; it is now the replacement, and an audit row says so.
+   */
+  case Rebound
+
+  /** It was not. `actual` is what it is (`None`: no binding). Nothing was changed or recorded. */
+  case Stale(actual: Option[Bound])
+
+/** The outcome of adopting an orphaned run. */
+enum Adoption:
+  /**
+   * The run had checkpoints or attempts and no binding; it is now bound, and an audit row says so.
+   */
+  case Adopted
+
+  /**
+   * It was not an orphan. `actual` is its binding, or `None` if the run is empty. Nothing changed.
+   */
+  case NotOrphaned(actual: Option[Bound])
+
+enum RebindKind:
+  case Rebind, Adopt
+
 /**
- * Nine methods now, not four - `recordAttempt` and `listAttempts` came with the failed-node-spend
- * fix, `costs` with the budget, and `bindRun` and `runBinding` with the graph guard. The README's
- * "four methods, an afternoon" line is kept in step, per CLAUDE.md's own policy against letting
- * documentation drift.
+ * One audit row: a run's binding changed because a caller vouched for it. Checkpoints are never
+ * touched. `old` is `None` for an adoption. The rows outlive `delete`.
+ */
+final case class RebindRecord(
+    runId: RunId,
+    kind: RebindKind,
+    old: Option[Bound],
+    replacement: Bound,
+    reason: Option[String],
+    at: java.time.Instant
+)
+
+/**
+ * Twelve methods now, not four - `recordAttempt` and `listAttempts` came with the failed-node-spend
+ * fix, `costs` with the budget, `bindRun` and `runBinding` with the graph guard, and `rebindRun`,
+ * `adoptOrphan` and `rebindHistory` with its sanctioned way past. The README's method count is kept
+ * in step, per CLAUDE.md's own policy against letting documentation drift.
  */
 trait CheckpointStore:
   def get(runId: RunId, nodeId: NodeId, attempt: Attempt): IO[StoreError, Option[Checkpoint]]
@@ -166,20 +250,55 @@ trait CheckpointStore:
   def delete(runId: RunId): IO[StoreError, Unit]
 
   /**
-   * Binds `runId` to `fingerprint` (a [[Fingerprint]] text) unless it is already bound, and reports
-   * what it found: [[Binding.Fresh]] if the run was empty and is now bound to `fingerprint`,
-   * [[Binding.Existing]] with the text that was bound first (never overwritten, whatever
-   * `fingerprint` says), or [[Binding.Orphaned]] if the run has checkpoints or attempt records but
-   * no binding, in which case nothing is written. One atomic step: of several concurrent binds of a
-   * fresh run exactly one sees `Fresh`, and the rest see its text.
+   * Binds `runId` to `offer` unless it is already bound, and reports what it found:
+   * [[Binding.Fresh]] if the run was empty and is now bound to `offer`, [[Binding.Existing]] with
+   * what was bound first (never overwritten, whatever `offer` says), or [[Binding.Orphaned]] if the
+   * run has checkpoints or attempt records but no binding, in which case nothing is written. One
+   * atomic step: of several concurrent binds of a fresh run exactly one sees `Fresh`, and the rest
+   * see its text.
    */
-  def bindRun(runId: RunId, fingerprint: String): IO[StoreError, Binding]
+  def bindRun(runId: RunId, offer: Bound): IO[StoreError, Binding]
 
   /**
    * The text `runId` is bound to, if any. For tooling and tests: `Interpreter` never calls it, so
    * it cannot become a way around [[bindRun]]'s single atomic decision.
    */
-  def runBinding(runId: RunId): IO[StoreError, Option[String]]
+  def runBinding(runId: RunId): IO[StoreError, Option[Bound]]
+
+  /**
+   * Compare-and-swap of a run's binding: if it is exactly `expected` (fingerprint text and
+   * version), it becomes `replacement` and an audit row is written, as one atomic step; otherwise
+   * nothing changes and nothing is recorded, and the result says what the binding is. The caller
+   * vouches that the replacement graph is compatible with the checkpoints already committed, which
+   * are never touched. `bound_at`, the time of the first binding, is not changed either.
+   */
+  def rebindRun(
+      runId: RunId,
+      expected: Bound,
+      replacement: Bound,
+      reason: Option[String],
+      at: java.time.Instant
+  ): IO[StoreError, Rebind]
+
+  /**
+   * The explicit way past [[Binding.Orphaned]], and deliberately not a case of [[rebindRun]]: it
+   * binds a run that has checkpoints or attempts and no binding to `replacement`, over checkpoints
+   * this graph may not have written. So it needs a `reason`, and writes an audit row. It refuses a
+   * run that is bound or empty (use [[bindRun]]) without changing anything.
+   */
+  def adoptOrphan(
+      runId: RunId,
+      replacement: Bound,
+      reason: String,
+      at: java.time.Instant
+  ): IO[StoreError, Adoption]
+
+  /**
+   * Every rebind and adoption recorded for `runId`, oldest first. `delete` leaves these rows: the
+   * audit exists for after the fact, and deleting a run is when what was rebound before it matters
+   * most. For tooling and tests; `Interpreter` never calls it.
+   */
+  def rebindHistory(runId: RunId): IO[StoreError, Chunk[RebindRecord]]
 
   /**
    * Records what one execution attempt cost, independent of whether it succeeded. See
@@ -213,9 +332,24 @@ object CheckpointStore:
     def delete(runId: RunId): IO[StoreError, Unit] = ZIO.unit
     // Remembers nothing, so every run is fresh and the graph guard is a no-op against this store.
     // `InterpreterSpec` relies on that.
-    def bindRun(runId: RunId, fingerprint: String): IO[StoreError, Binding] =
+    def bindRun(runId: RunId, offer: Bound): IO[StoreError, Binding] =
       ZIO.succeed(Binding.Fresh)
-    def runBinding(runId: RunId): IO[StoreError, Option[String]] = ZIO.none
+    def runBinding(runId: RunId): IO[StoreError, Option[Bound]] = ZIO.none
+    def rebindRun(
+        runId: RunId,
+        expected: Bound,
+        replacement: Bound,
+        reason: Option[String],
+        at: java.time.Instant
+    ): IO[StoreError, Rebind] = ZIO.succeed(Rebind.Stale(None))
+    def adoptOrphan(
+        runId: RunId,
+        replacement: Bound,
+        reason: String,
+        at: java.time.Instant
+    ): IO[StoreError, Adoption] = ZIO.succeed(Adoption.NotOrphaned(None))
+    def rebindHistory(runId: RunId): IO[StoreError, Chunk[RebindRecord]] =
+      ZIO.succeed(Chunk.empty)
     def recordAttempt(record: AttemptRecord): IO[StoreError, Unit] = ZIO.unit
     def listAttempts(runId: RunId): IO[StoreError, Chunk[AttemptRecord]] =
       ZIO.succeed(Chunk.empty)
