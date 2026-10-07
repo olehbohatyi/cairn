@@ -672,8 +672,10 @@ Recorded at the code that would change, not just here.
   matches, the binding becomes the new graph's under the ambient version, an
   audit row (old and new, both fields, the time, an optional reason) is written
   in the same step, and the result reports the structural comparison it
-  overrode; if not, nothing changes and nothing is recorded, and the result says
-  what the binding is. `adoptOrphan(runId, graph, reason)` is the explicit way
+  overrode and the `Bound` it wrote (a rebind outside `GraphVersion.within` writes
+  no version, and only `written` shows it, since the comparison is `Same`); if
+  not, nothing changes and nothing is recorded, and the result says what the
+  binding is. `adoptOrphan(runId, graph, reason)` is the explicit way
   past `BindingMissing`, a separate method and not a case of `rebind`, because it
   binds over checkpoints this graph may not have written: it requires a reason,
   writes an audit row, and refuses a bound run and an empty one. Neither touches
