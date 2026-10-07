@@ -826,14 +826,11 @@ Recorded at the code that would change, not just here.
   Verified by the store contract `RunBindingContract` (29 tests, run against both
   stores, the 8-fiber ones on a pool of 16), `GraphBindingSpec` (25),
   `PostgresRunBindingSpec` (8), `GraphVersionSpec` (5), and by breaking the code
-  41 ways, 40 caught and one not (the lock removed from `rebindRun`, above), then
-  five more on `rebindRun`'s compare (text only, version only, `IS NOT DISTINCT
-  FROM` as `=`; text only and version only again in the in-memory store), all caught; the
-  version-only one passed the stale test as it was first written, which is why
-  that test now has a right-version, wrong-text case: 8
-  in the in-memory store, 7 in the Postgres store, 5 in `Interpreter` (the
-  compare skipped, `Orphaned` treated as `Fresh`, a non-`Same` result ignored,
-  the bind after the run, and the compare done before the bind). Coverage limits:
+  46 ways, 45 caught and one not (the lock removed from `rebindRun`, above): 41
+  at first, of which 8 in the in-memory store, 7 in the Postgres store, 5 in
+  `Interpreter` (the compare skipped, `Orphaned` treated as `Fresh`, a non-`Same`
+  result ignored, the bind after the run, and the compare done before the bind).
+  Coverage limits:
   that last one fails only the 200-race two-graphs test, so every single-threaded
   test is blind to a gap between checking and binding, and that in-memory race
   test is the only tripwire for it. On Postgres, bind atomicity rests on the
@@ -842,6 +839,12 @@ Recorded at the code that would change, not just here.
   tests resume a run through the compare path (checked by refusing every
   `Existing` run).
 
+  The five added later, on `rebindRun`'s compare, were all caught: text only,
+  version only and `IS NOT DISTINCT FROM` as `=` in the Postgres store, text only
+  and version only in the in-memory store. The version-only one passed the stale
+  test as it was first written, which is why that test now has a right-version,
+  wrong-text case.
+
   Cost, one-node run, real Postgres, a container on the same host: the bind adds
   about 3.2 and 3.35 ms on a fresh `RunId` (lock plus an insert that takes effect;
   medians of 3 and then 7 trials, 5.62 against 2.27 ms), and about 4.25 ms on a
@@ -849,9 +852,9 @@ Recorded at the code that would change, not just here.
   per-trial differences, whose medians were 5.52 against 1.25 ms, a difference of
   4.27; the differences ranged 3.77 to 5.48 ms; measured again after the graph
   name and version columns were added, the earlier figure having been 4.45 ms,
-  5.62 against 1.17 ms), which is the case the guard exists for. Fifty nodes is within noise
-  (cell spread 104 to 156 ms). `Fingerprint.of` itself takes about 0.4 to 0.55 ms
-  for 50 nodes and 1 to 5 microseconds for one.
+  5.62 against 1.17 ms), which is the case the guard exists for. Fifty nodes is
+  within noise (cell spread 104 to 156 ms). `Fingerprint.of` itself takes about
+  0.4 to 0.55 ms for 50 nodes and 1 to 5 microseconds for one.
 
   The upgrade path. The guard is on by default. A graph change under an
   in-flight `RunId`, a stored text of another format version, an unreadable one,
