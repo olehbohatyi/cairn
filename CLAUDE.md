@@ -116,6 +116,11 @@ would tell the caller something untrue.
 the pending approval, hence `Either[Suspended, O]` in the success channel.
 Getting this wrong forces a painful refactor later.
 
+On `run`, which returns `O` and so has no value to give for a held gate, the same
+condition is a typed failure, `GraphError.AwaitingApproval`, a seventh case
+carrying the same data as `Suspended` (see "Gate and suspension" in Open
+decisions). `Suspended` remains a success value on `runOrSuspend`.
+
 ## Checkpoint contract
 
 One row per `(runId, nodeId, attempt)`: the node output encoded via its
@@ -1114,3 +1119,31 @@ Recorded at the code that would change, not just here.
   `accept` or `judge` calls a model, but no longer a hole when one does. Not
   covered: a judge that times out after reporting spend, where the spend before
   the interrupt is read back but no test asserts it.
+- **`Gate` and suspension: Outcome threaded (Week 5, step a); the rest is design,
+  not built.** `Interpreter` now returns an internal `Outcome`, `Done(value)` or
+  `Held(at)`, through `Seq`, `FanOut`, `Loop` and `Verify`; nothing in the public
+  API can produce a `Held` yet. Dependencies that step (c) must close, so they
+  cannot be left behind:
+  - `Interpreter.holdAfter`, a `private[cairn]` `FiberRef` that makes an `Effect`
+    report `Held` after it commits, exists only because the ADT has no node that
+    holds. It is deleted in (c), and `HeldPropagationSpec` is moved onto a real
+    `Gate` in the same change.
+  - The public `run` meets a `Held` with `notYetInterpreted`, a defect. That is
+    unreachable today only because nothing but the seam produces one; (c) replaces
+    it with `AwaitingApproval`, and until then no public API can reach it.
+  - Semantics, pinned in `HeldPropagationSpec` (9 tests): a held `Seq` left runs
+    nothing after it; a `Loop` body that is held runs no `accept` and does not
+    advance the attempt, so a resume recomputes the same attempt; a `Verify`
+    inner that is held calls no judge; a `FanOut` with a held branch lets the
+    other branches finish and checkpoint, does not join, and reports every held
+    position in branch index order (not completion or string order). That last
+    guarantee holds only when no branch fails first: a failing branch still wins,
+    and `foreachPar` interrupts its siblings, so a held or slow sibling's work is
+    checkpointed only if it finished before the failure.
+  - Resume overlap. A lease on a resumed run takes a heartbeat; a holder that
+    stalls past its lease overlaps the next holder and both can run, and bill, the
+    same uncommitted nodes. Writes are write-once per key, so state is not
+    corrupted. The longest stall a holder survives before its heartbeat is missed
+    is a number to measure when the claim step is built, and the idempotency key
+    is a mitigation only for callers who pass it through; nothing in cairn forces
+    them to.
