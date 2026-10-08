@@ -103,6 +103,35 @@ object HeldPropagationSpec extends ZIOSpecDefault:
           assertTrue(at.size == 2, at(0).contains("x"), at(1).contains("z"))
         case Outcome.Done(_) => assertNever("expected Held")
     },
+    test("FanOut: held positions follow branch index, not completion order or string order") {
+      // 11 branches: by string "f#10" sorts before "f#2", and the branch at index 10 finishes
+      // first because the branch at index 2 waits for it. Only branch index gives [h2, h10].
+      for
+        store <- InMemoryStore.make
+        release <- Promise.make[Nothing, Unit]
+        calls <- Ref.make(0)
+        branches = Chunk.tabulate(11) {
+          case 2 =>
+            Node.Effect[Any, String, Int, Int](NodeId("h2"), i => release.await.as(i), intSchema)
+          case 10 =>
+            Node.Effect[Any, String, Int, Int](
+              NodeId("h10"),
+              i => release.succeed(()).as(i),
+              intSchema
+            )
+          case i => counted(s"b$i", calls)
+        }
+        graph = Node.FanOut[Any, String, Int, Int](
+          NodeId("f"),
+          NonEmptyChunk(branches.head, branches.tail*),
+          _ => 0
+        )
+        result <- outcome(store, graph, Set("h2", "h10"))
+      yield result match
+        case Outcome.Held(at) =>
+          assertTrue(at.size == 2, at(0).contains("h2"), at(1).contains("h10"))
+        case Outcome.Done(_) => assertNever("expected Held")
+    },
     test("FanOut: a failing branch still wins over a held one") {
       for
         store <- InMemoryStore.make
@@ -114,6 +143,23 @@ object HeldPropagationSpec extends ZIOSpecDefault:
         )
         result <- outcome(store, graph, Set("h")).either
       yield assertTrue(result == Left(GraphError.NodeFailed(NodeId("bad"), "boom")))
+    },
+    test("FanOut: a failing branch interrupts a slow held sibling, whose work is not checkpointed") {
+      // Pins the caveat to "siblings finish": that holds only when no branch fails first.
+      for
+        store <- InMemoryStore.make
+        slow = Node.Effect[Any, String, Int, Int](NodeId("h"), _ => ZIO.never, intSchema)
+        graph = Node.FanOut[Any, String, Int, Int](
+          NodeId("f"),
+          NonEmptyChunk(slow, failing("bad")),
+          _ => 0
+        )
+        result <- outcome(store, graph, Set("h")).either
+        committed <- keys(store)
+      yield assertTrue(
+        result == Left(GraphError.NodeFailed(NodeId("bad"), "boom")),
+        committed.isEmpty
+      )
     },
     test("Loop: a held body runs no accept and does not advance the attempt; resume carries on") {
       for
