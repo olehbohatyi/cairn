@@ -54,12 +54,13 @@ object Interpreter:
     bind(node, runId) *> run(node, input, runId, Attempt.first, Path.root)
 
   /**
-   * Test seam, removed when `Gate` can produce a `Held` itself: an `Effect` whose id is in the set,
-   * once its value is committed or replayed, reports `Held` instead of `Done`. Like `Budget.ref` it
-   * is read-only configuration set through `locally`, and the default is empty.
+   * Test seam, removed when `Gate` can produce a `Held` itself: an `Effect` for which the predicate
+   * holds at its attempt, once its value is committed or replayed, reports `Held` instead of
+   * `Done`. Like `Budget.ref` it is read-only configuration set through `locally`, and the default
+   * holds nothing.
    */
-  private[cairn] val holdAfter: FiberRef[Set[NodeId]] =
-    Unsafe.unsafely(FiberRef.unsafe.make(Set.empty[NodeId]))
+  private[cairn] val holdAfter: FiberRef[(NodeId, Attempt) => Boolean] =
+    Unsafe.unsafely(FiberRef.unsafe.make((_: NodeId, _: Attempt) => false))
 
   /**
    * Binds the run to the graph before any node runs, so a graph that is not the run's own is
@@ -111,7 +112,7 @@ object Interpreter:
       case n: Node.Effect[R, E, I, O] =>
         effect(n, input, runId, attempt, path).flatMap(value =>
           holdAfter.get.map(held =>
-            if held.contains(n.id) then Outcome.Held(NonEmptyChunk(path.qualify(n.id).value))
+            if held(n.id, attempt) then Outcome.Held(NonEmptyChunk(path.qualify(n.id).value))
             else Outcome.Done(value)
           )
         )
@@ -424,8 +425,9 @@ object Interpreter:
               path
             )
         }
-      // Held: no `accept` runs and the attempt does not advance, so a resume recomputes this same
-      // attempt, replays the body, and carries on from the hold.
+      // Held: no `accept` runs and the attempt does not advance. A resume iterates again from
+      // attempt 0, replaying every earlier body and verdict from the store, and reaches this same
+      // attempt, where it replays the body and carries on from the hold.
       case Outcome.Held(at) => ZIO.succeed(Outcome.Held(at))
     }
 

@@ -28,10 +28,15 @@ object HeldPropagationSpec extends ZIOSpecDefault:
   private def outcome(
       store: CheckpointStore,
       graph: Graph,
-      held: Set[String]
+      held: Set[String],
+      onlyAt: Option[Attempt] = None
   ): IO[GraphError[String], Outcome[Int]] =
     Interpreter.holdAfter
-      .locally(held.map(NodeId(_)))(Interpreter.runOutcome(graph, 1, runId))
+      .locally((id: NodeId, attempt: Attempt) =>
+        held.contains(id.value) && onlyAt.forall(_ == attempt)
+      )(
+        Interpreter.runOutcome(graph, 1, runId)
+      )
       .provideEnvironment(ZEnvironment(store))
 
   private def listed(store: CheckpointStore): UIO[Chunk[Checkpoint]] =
@@ -144,7 +149,9 @@ object HeldPropagationSpec extends ZIOSpecDefault:
         result <- outcome(store, graph, Set("h")).either
       yield assertTrue(result == Left(GraphError.NodeFailed(NodeId("bad"), "boom")))
     },
-    test("FanOut: a failing branch interrupts a slow held sibling, whose work is not checkpointed") {
+    test(
+      "FanOut: a failing branch interrupts a slow held sibling, whose work is not checkpointed"
+    ) {
       // Pins the caveat to "siblings finish": that holds only when no branch fails first.
       for
         store <- InMemoryStore.make
@@ -160,7 +167,7 @@ object HeldPropagationSpec extends ZIOSpecDefault:
         result == Left(GraphError.NodeFailed(NodeId("bad"), "boom")),
         committed.isEmpty
       )
-    },
+    } @@ TestAspect.timeout(10.seconds),
     test("Loop: a held body runs no accept and does not advance the attempt; resume carries on") {
       for
         store <- InMemoryStore.make
@@ -194,6 +201,40 @@ object HeldPropagationSpec extends ZIOSpecDefault:
         acceptRuns == 1
       )
     },
+    test("Loop: a hold at attempt 1 replays attempt 0 and its verdict, and judges attempt 1 once") {
+      for
+        store <- InMemoryStore.make
+        bodyRuns <- Ref.make(0)
+        accepted <- Ref.make(Chunk.empty[Int])
+        loopBody = Node.Effect[Any, String, (Int, Option[Node.Loop.Feedback]), Int](
+          NodeId("l"),
+          { case (_, feedback) =>
+            bodyRuns.update(_ + 1).as(if feedback.isEmpty then 10 else 11)
+          },
+          intSchema
+        )
+        graph: Graph = Node.Loop[Any, String, Int, Int](
+          NodeId("loop"),
+          loopBody,
+          out => accepted.update(_ :+ out).as(out == 11),
+          max = 3
+        )
+        first <- outcome(store, graph, Set("l"), onlyAt = Some(Attempt.first.next))
+        checkpoints <- listed(store)
+        resumed <- outcome(store, graph, Set.empty)
+        bodies <- bodyRuns.get
+        verdicts <- accepted.get
+      yield assertTrue(
+        // body 0, the verdict on it, and body 1, which is held
+        checkpoints.size == 3,
+        checkpoints.count(_.attempt == Attempt.first.next) == 1,
+        first == Outcome.Held(NonEmptyChunk("loop/l")),
+        resumed == Outcome.Done(11),
+        // each body ran once and each verdict was computed once: attempt 0's was replayed
+        bodies == 2,
+        verdicts == Chunk(10, 11)
+      )
+    },
     test("Verify: a held inner calls no judge; resume judges once") {
       for
         store <- InMemoryStore.make
@@ -222,7 +263,9 @@ object HeldPropagationSpec extends ZIOSpecDefault:
         store <- InMemoryStore.make
         calls <- Ref.make(0)
         exit <- Interpreter.holdAfter
-          .locally(Set(NodeId("h")))(Interpreter.run(counted("h", calls), 1, runId))
+          .locally((id: NodeId, _: Attempt) => id == NodeId("h"))(
+            Interpreter.run(counted("h", calls), 1, runId)
+          )
           .provideEnvironment(ZEnvironment(store))
           .exit
       yield assertTrue(exit.causeOption.exists(_.isDie))
