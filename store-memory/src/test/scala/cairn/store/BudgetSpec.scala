@@ -89,6 +89,29 @@ object BudgetSpec extends ZIOSpecDefault:
             def recordAttempt(a: AttemptRecord) = store.recordAttempt(a)
             def listAttempts(r: RunId) = reads.update(_ + 1) *> store.listAttempts(r)
             def costs(r: RunId) = reads.update(_ + 1) *> store.costs(r)
+            def evaluateGate(
+                r: RunId,
+                g: NodeId,
+                a: Attempt,
+                required: Boolean,
+                at: java.time.Instant
+            ) = store.evaluateGate(r, g, a, required, at)
+            def gateState(r: RunId, g: NodeId, a: Attempt) = store.gateState(r, g, a)
+            def pendingGates(r: RunId) = store.pendingGates(r)
+            def decideGate(
+                r: RunId,
+                g: NodeId,
+                a: Attempt,
+                d: Decision,
+                by: String,
+                why: Option[String],
+                at: java.time.Instant
+            ) = store.decideGate(r, g, a, d, by, why, at)
+            def gateDecisions(r: RunId) = store.gateDecisions(r)
+            def claimRun(r: RunId, holder: String, lease: Duration) =
+              store.claimRun(r, holder, lease)
+            def renewRun(r: RunId, token: Long, lease: Duration) = store.renewRun(r, token, lease)
+            def releaseRun(r: RunId, token: Long) = store.releaseRun(r, token)
           n <- Ref.make(0)
           _ <- Interpreter
             .run(spends("a", 5, n), 0, RunId("run"))

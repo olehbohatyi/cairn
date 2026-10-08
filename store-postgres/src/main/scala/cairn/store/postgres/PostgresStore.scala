@@ -93,6 +93,8 @@ final class PostgresStore private (ds: DataSource) extends CheckpointStore:
       update(conn, "DELETE FROM cairn_checkpoint WHERE run_id = ?", runId.value)
       update(conn, "DELETE FROM cairn_attempt WHERE run_id = ?", runId.value)
       update(conn, "DELETE FROM cairn_run WHERE run_id = ?", runId.value)
+      update(conn, "DELETE FROM cairn_gate WHERE run_id = ?", runId.value)
+      update(conn, "DELETE FROM cairn_run_lease WHERE run_id = ?", runId.value)
     }
 
   /**
@@ -242,6 +244,196 @@ final class PostgresStore private (ds: DataSource) extends CheckpointStore:
         (acc, row) => acc.flatMap(done => row.map(done :+ _))
       })
     )
+
+  /**
+   * A plain insert that does nothing on a conflict, then (only when it did nothing) a read of what
+   * is stored, which is the answer: the first evaluation is authoritative.
+   *
+   * Takes the per-run lock, and needs it together with `decideGate`: removing it from either one is
+   * enough to expose the race. Measured against real Postgres without it, 699 of 5000
+   * evaluate-versus-decide races (1173 and 1750 of 5000 with less jitter) made `decideGate` return
+   * `AlreadyDecided` for a gate that was still `Pending`: its `UPDATE` ran before the evaluation
+   * committed and its following `SELECT` after. With the lock, 0 of 5000, both orders occurring
+   * evenly. No other gate or lease pair showed an anomaly without a lock (see CLAUDE.md), so
+   * `claimRun`, `renewRun` and `releaseRun` take none, which saves a round trip per heartbeat.
+   */
+  def evaluateGate(
+      runId: RunId,
+      gate: NodeId,
+      attempt: Attempt,
+      required: Boolean,
+      at: Instant
+  ): IO[StoreError, GateState] =
+    transaction { conn =>
+      lockRun(conn, runId)
+      val proposed = GateState(
+        runId,
+        gate,
+        attempt,
+        if required then GateStatus.Pending else GateStatus.NotRequired,
+        at,
+        None,
+        None,
+        None
+      )
+      val inserted = Using.resource(conn.prepareStatement(InsertGate)) { ps =>
+        ps.setString(1, runId.value)
+        ps.setString(2, gate.value)
+        ps.setInt(3, attempt.value)
+        ps.setString(4, statusText(proposed.status))
+        ps.setObject(5, toOffset(at))
+        ps.executeUpdate()
+      }
+      if inserted == 1 then Right(proposed)
+      // A row that is gone again by now was deleted with its run in between: as if this
+      // evaluation had come first.
+      else selectGate(conn, runId, gate, attempt).map(_.getOrElse(proposed))
+    }.flatMap(ZIO.fromEither(_))
+
+  def gateState(runId: RunId, gate: NodeId, attempt: Attempt): IO[StoreError, Option[GateState]] =
+    io(conn => selectGate(conn, runId, gate, attempt))().flatMap(ZIO.fromEither(_))
+
+  def pendingGates(runId: RunId): IO[StoreError, Chunk[GateState]] =
+    io { conn =>
+      Using.resource(conn.prepareStatement(SelectPendingGates)) { ps =>
+        ps.setString(1, runId.value)
+        Using.resource(ps.executeQuery()) { rs =>
+          val rows = Chunk.newBuilder[Either[StoreError, GateState]]
+          while rs.next() do rows += readGate(rs)
+          rows.result()
+        }
+      }
+    }().flatMap(rows =>
+      ZIO.fromEither(rows.foldLeft[Either[StoreError, Chunk[GateState]]](Right(Chunk.empty)) {
+        (acc, row) => acc.flatMap(done => row.map(done :+ _))
+      })
+    )
+
+  /**
+   * One transaction: an `UPDATE` that matches only a `pending` row, whose update count is the
+   * answer, and, if it matched, the audit row. Of two concurrent decisions on one gate the row lock
+   * lets exactly one match. When it matched nothing, what is stored is read back. Takes the per-run
+   * lock: see `evaluateGate` for why that is what keeps the read-back from contradicting the
+   * update.
+   */
+  def decideGate(
+      runId: RunId,
+      gate: NodeId,
+      attempt: Attempt,
+      decision: Decision,
+      decidedBy: String,
+      reason: Option[String],
+      at: Instant
+  ): IO[StoreError, Decide] =
+    transaction { conn =>
+      lockRun(conn, runId)
+      val decided = Using.resource(conn.prepareStatement(DecideGate)) { ps =>
+        ps.setString(1, if decision == Decision.Grant then "granted" else "denied")
+        ps.setObject(2, toOffset(at))
+        ps.setString(3, decidedBy)
+        setOptString(ps, 4, reason)
+        ps.setString(5, runId.value)
+        ps.setString(6, gate.value)
+        ps.setInt(7, attempt.value)
+        ps.executeUpdate()
+      }
+      if decided == 1 then
+        Using.resource(conn.prepareStatement(InsertGateDecision)) { ps =>
+          ps.setString(1, runId.value)
+          ps.setString(2, gate.value)
+          ps.setInt(3, attempt.value)
+          ps.setString(4, decision.toString)
+          ps.setString(5, decidedBy)
+          setOptString(ps, 6, reason)
+          ps.setObject(7, toOffset(at))
+          ps.executeUpdate()
+        }
+        Right(Decide.Decided)
+      else
+        selectGate(conn, runId, gate, attempt).map(
+          _.fold(Decide.NoSuchGate)(Decide.AlreadyDecided(_))
+        )
+    }.flatMap(ZIO.fromEither(_))
+
+  def gateDecisions(runId: RunId): IO[StoreError, Chunk[GateDecisionRecord]] =
+    io { conn =>
+      Using.resource(conn.prepareStatement(SelectGateDecisions)) { ps =>
+        ps.setString(1, runId.value)
+        Using.resource(ps.executeQuery()) { rs =>
+          val rows = Chunk.newBuilder[GateDecisionRecord]
+          while rs.next() do
+            rows += GateDecisionRecord(
+              runId,
+              NodeId(rs.getString("gate_key")),
+              Attempt(rs.getInt("attempt")),
+              Decision.valueOf(rs.getString("decision")),
+              rs.getString("decided_by"),
+              Option(rs.getString("reason")),
+              rs.getObject("at", classOf[OffsetDateTime]).toInstant
+            )
+          rows.result()
+        }
+      }
+    }()
+
+  /**
+   * One upsert that takes the lease only when there is none or the held one has expired by
+   * Postgres's `clock_timestamp()`, and returns the new token; no row back means someone holds it,
+   * and that holder is read. The token is `nextval` of one sequence, so it is unique and increasing
+   * across runs and survives `delete`.
+   */
+  def claimRun(runId: RunId, holder: String, lease: Duration): IO[StoreError, Claim] =
+    transaction { conn =>
+      def tryClaim(retries: Int): Either[StoreError, Claim] =
+        val token = Using.resource(conn.prepareStatement(ClaimLease)) { ps =>
+          ps.setString(1, runId.value)
+          ps.setString(2, holder)
+          ps.setLong(3, lease.toMillis)
+          Using.resource(ps.executeQuery())(rs => if rs.next() then Some(rs.getLong(1)) else None)
+        }
+        token match
+          case Some(t) => Right(Claim.Acquired(t))
+          case None =>
+            val held = Using.resource(conn.prepareStatement(SelectLease)) { ps =>
+              ps.setString(1, runId.value)
+              Using.resource(ps.executeQuery()) { rs =>
+                if rs.next() then
+                  Some(
+                    Claim.Busy(
+                      rs.getString("holder"),
+                      rs.getObject("expires_at", classOf[OffsetDateTime]).toInstant
+                    )
+                  )
+                else None
+              }
+            }
+            held match
+              case Some(busy) => Right(busy)
+              // Released or deleted between the upsert and the read: ask again.
+              case None if retries > 0 => tryClaim(retries - 1)
+              case None => Left(StoreError.Backend("a lease row vanished while it was claimed"))
+      tryClaim(3)
+    }.flatMap(ZIO.fromEither(_))
+
+  def renewRun(runId: RunId, token: Long, lease: Duration): IO[StoreError, Renewal] =
+    io { conn =>
+      Using.resource(conn.prepareStatement(RenewLease)) { ps =>
+        ps.setLong(1, lease.toMillis)
+        ps.setString(2, runId.value)
+        ps.setLong(3, token)
+        if ps.executeUpdate() == 1 then Renewal.Renewed else Renewal.Lost
+      }
+    }()
+
+  def releaseRun(runId: RunId, token: Long): IO[StoreError, Unit] =
+    io { conn =>
+      Using.resource(conn.prepareStatement(ReleaseLease)) { ps =>
+        ps.setString(1, runId.value)
+        ps.setLong(2, token)
+        ps.executeUpdate()
+        ()
+      }
+    }()
 
   def recordAttempt(record: AttemptRecord): IO[StoreError, Unit] =
     io { conn =>
@@ -440,8 +632,12 @@ object PostgresStore:
    * 4: graph versions and the rebind audit. `cairn_run` gained `graph_name` and `graph_version`,
    * which `CREATE TABLE IF NOT EXISTS` cannot add to a table that already exists, and
    * `cairn_run_rebind` was added; a database written under 3 is rejected at startup.
+   *
+   * 5: gates and leases. `cairn_gate`, `cairn_gate_decision`, `cairn_run_lease` and the
+   * `cairn_lease_token` sequence were added, and `delete` now clears the first and third. A
+   * database written under 4 is rejected at startup, not left to fail on its first gate.
    */
-  private[postgres] val SchemaVersion = 4
+  private[postgres] val SchemaVersion = 5
 
   /** What `migrate` does, given what it found. Pure, so the whole table is testable offline. */
   private[postgres] enum Migration:
@@ -516,7 +712,42 @@ object PostgresStore:
       |  reason            TEXT,
       |  rebound_at        TIMESTAMPTZ NOT NULL
       |)""".stripMargin,
-    "CREATE INDEX IF NOT EXISTS cairn_run_rebind_run ON cairn_run_rebind (run_id)"
+    "CREATE INDEX IF NOT EXISTS cairn_run_rebind_run ON cairn_run_rebind (run_id)",
+    // State: `delete` removes it with the run.
+    """CREATE TABLE IF NOT EXISTS cairn_gate (
+      |  run_id       TEXT        NOT NULL,
+      |  gate_key     TEXT        NOT NULL,
+      |  attempt      INTEGER     NOT NULL,
+      |  status       TEXT        NOT NULL,
+      |  evaluated_at TIMESTAMPTZ NOT NULL,
+      |  decided_at   TIMESTAMPTZ,
+      |  decided_by   TEXT,
+      |  reason       TEXT,
+      |  PRIMARY KEY (run_id, gate_key, attempt),
+      |  CHECK (
+      |    (status IN ('granted', 'denied') AND decided_at IS NOT NULL AND decided_by IS NOT NULL)
+      |    OR (status IN ('not_required', 'pending') AND decided_at IS NULL AND decided_by IS NULL)
+      |  )
+      |)""".stripMargin,
+    // Audit: no foreign key, and `delete` does not touch it.
+    """CREATE TABLE IF NOT EXISTS cairn_gate_decision (
+      |  id         BIGSERIAL   PRIMARY KEY,
+      |  run_id     TEXT        NOT NULL,
+      |  gate_key   TEXT        NOT NULL,
+      |  attempt    INTEGER     NOT NULL,
+      |  decision   TEXT        NOT NULL,
+      |  decided_by TEXT        NOT NULL,
+      |  reason     TEXT,
+      |  at         TIMESTAMPTZ NOT NULL
+      |)""".stripMargin,
+    "CREATE INDEX IF NOT EXISTS cairn_gate_decision_run ON cairn_gate_decision (run_id)",
+    "CREATE SEQUENCE IF NOT EXISTS cairn_lease_token",
+    """CREATE TABLE IF NOT EXISTS cairn_run_lease (
+      |  run_id     TEXT        PRIMARY KEY,
+      |  holder     TEXT        NOT NULL,
+      |  token      BIGINT      NOT NULL,
+      |  expires_at TIMESTAMPTZ NOT NULL
+      |)""".stripMargin
   )
 
   private val Columns =
@@ -576,6 +807,48 @@ object PostgresStore:
     "SELECT kind, old_fingerprint, old_graph_name, old_graph_version, new_fingerprint, " +
       "new_graph_name, new_graph_version, reason, rebound_at FROM cairn_run_rebind " +
       "WHERE run_id = ? ORDER BY id"
+
+  private val InsertGate =
+    "INSERT INTO cairn_gate (run_id, gate_key, attempt, status, evaluated_at) " +
+      "VALUES (?, ?, ?, ?, ?) ON CONFLICT (run_id, gate_key, attempt) DO NOTHING"
+
+  private val GateColumns =
+    "run_id, gate_key, attempt, status, evaluated_at, decided_at, decided_by, reason"
+
+  private val SelectGate =
+    s"SELECT $GateColumns FROM cairn_gate WHERE run_id = ? AND gate_key = ? AND attempt = ?"
+
+  private val SelectPendingGates =
+    s"SELECT $GateColumns FROM cairn_gate WHERE run_id = ? AND status = 'pending' " +
+      "ORDER BY gate_key COLLATE \"C\", attempt"
+
+  private val DecideGate =
+    "UPDATE cairn_gate SET status = ?, decided_at = ?, decided_by = ?, reason = ? " +
+      "WHERE run_id = ? AND gate_key = ? AND attempt = ? AND status = 'pending'"
+
+  private val InsertGateDecision =
+    "INSERT INTO cairn_gate_decision (run_id, gate_key, attempt, decision, decided_by, reason, at) " +
+      "VALUES (?, ?, ?, ?, ?, ?, ?)"
+
+  private val SelectGateDecisions =
+    "SELECT gate_key, attempt, decision, decided_by, reason, at FROM cairn_gate_decision " +
+      "WHERE run_id = ? ORDER BY id"
+
+  private val ClaimLease =
+    "INSERT INTO cairn_run_lease (run_id, holder, token, expires_at) " +
+      "VALUES (?, ?, nextval('cairn_lease_token'), " +
+      "clock_timestamp() + (? * interval '1 millisecond')) " +
+      "ON CONFLICT (run_id) DO UPDATE SET holder = EXCLUDED.holder, token = EXCLUDED.token, " +
+      "expires_at = EXCLUDED.expires_at WHERE cairn_run_lease.expires_at <= clock_timestamp() " +
+      "RETURNING token"
+
+  private val SelectLease = "SELECT holder, expires_at FROM cairn_run_lease WHERE run_id = ?"
+
+  private val RenewLease =
+    "UPDATE cairn_run_lease SET expires_at = clock_timestamp() + (? * interval '1 millisecond') " +
+      "WHERE run_id = ? AND token = ?"
+
+  private val ReleaseLease = "DELETE FROM cairn_run_lease WHERE run_id = ? AND token = ?"
 
   private val SelectAttempts =
     "SELECT run_id, node_id, attempt, outcome, cost_micros, currency, input_tokens, " +
@@ -644,6 +917,47 @@ object PostgresStore:
       ps.setString(2, runId.value)
       Using.resource(ps.executeQuery())(_.next())
       ()
+    }
+
+  private def statusText(status: GateStatus): String = status match
+    case GateStatus.NotRequired => "not_required"
+    case GateStatus.Pending => "pending"
+    case GateStatus.Granted => "granted"
+    case GateStatus.Denied => "denied"
+
+  private def readGate(rs: ResultSet): Either[StoreError, GateState] =
+    val status = rs.getString("status") match
+      case "not_required" => Right(GateStatus.NotRequired)
+      case "pending" => Right(GateStatus.Pending)
+      case "granted" => Right(GateStatus.Granted)
+      case "denied" => Right(GateStatus.Denied)
+      case other => Left(StoreError.Backend(s"unknown gate status: $other"))
+    status.map { s =>
+      GateState(
+        RunId(rs.getString("run_id")),
+        NodeId(rs.getString("gate_key")),
+        Attempt(rs.getInt("attempt")),
+        s,
+        rs.getObject("evaluated_at", classOf[OffsetDateTime]).toInstant,
+        Option(rs.getObject("decided_at", classOf[OffsetDateTime])).map(_.toInstant),
+        Option(rs.getString("decided_by")),
+        Option(rs.getString("reason"))
+      )
+    }
+
+  private def selectGate(
+      conn: Connection,
+      runId: RunId,
+      gate: NodeId,
+      attempt: Attempt
+  ): Either[StoreError, Option[GateState]] =
+    Using.resource(conn.prepareStatement(SelectGate)) { ps =>
+      ps.setString(1, runId.value)
+      ps.setString(2, gate.value)
+      ps.setInt(3, attempt.value)
+      Using.resource(ps.executeQuery())(rs =>
+        if rs.next() then readGate(rs).map(Some(_)) else Right(None)
+      )
     }
 
   private def selectBinding(conn: Connection, runId: RunId): Either[StoreError, Option[Bound]] =

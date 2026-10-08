@@ -317,6 +317,58 @@ trait CheckpointStore:
    */
   def costs(runId: RunId): IO[StoreError, Chunk[Money]]
 
+  /**
+   * Records the evaluation of a gate, write-once: the first call stores `Pending` if `required` and
+   * `NotRequired` if not, and every later call returns the stored state whatever `required` says.
+   * That is what makes the evaluation authoritative on replay, so editing a gate's `when` between
+   * suspend and resume changes nothing for an evaluation already made.
+   */
+  def evaluateGate(
+      runId: RunId,
+      gate: NodeId,
+      attempt: Attempt,
+      required: Boolean,
+      at: java.time.Instant
+  ): IO[StoreError, GateState]
+
+  def gateState(runId: RunId, gate: NodeId, attempt: Attempt): IO[StoreError, Option[GateState]]
+
+  /** The run's gates that are `Pending`, in no particular order. */
+  def pendingGates(runId: RunId): IO[StoreError, Chunk[GateState]]
+
+  /**
+   * Compare-and-swap from `Pending` to the decision, with an audit row written in the same step. Of
+   * several concurrent decisions on one gate exactly one is [[Decide.Decided]]. `decidedBy` is
+   * recorded, not verified.
+   */
+  def decideGate(
+      runId: RunId,
+      gate: NodeId,
+      attempt: Attempt,
+      decision: Decision,
+      decidedBy: String,
+      reason: Option[String],
+      at: java.time.Instant
+  ): IO[StoreError, Decide]
+
+  /** Every decision recorded for the run, oldest first. Survives `delete`. */
+  def gateDecisions(runId: RunId): IO[StoreError, Chunk[GateDecisionRecord]]
+
+  /**
+   * Takes the run's lease if none is held or the held one has expired. Time is the store's own
+   * clock (a lease exists so separate processes agree, so it cannot depend on each one's clock):
+   * Postgres's `clock_timestamp()`, and ZIO's `Clock` in memory. The token is unique and strictly
+   * increasing across all runs, and `delete` does not reset it, so a holder whose lease was deleted
+   * or taken over can never renew a later one.
+   */
+  def claimRun(runId: RunId, holder: String, lease: Duration): IO[StoreError, Claim]
+
+  /** Extends the lease named by `token`, expired or not, unless someone else has taken it. */
+  def renewRun(runId: RunId, token: Long, lease: Duration): IO[StoreError, Renewal]
+
+  /** Releases the lease named by `token`; a token that is not current changes nothing. */
+  def releaseRun(runId: RunId, token: Long): IO[StoreError, Unit]
+
 object CheckpointStore:
 
   /**
@@ -354,5 +406,49 @@ object CheckpointStore:
     def listAttempts(runId: RunId): IO[StoreError, Chunk[AttemptRecord]] =
       ZIO.succeed(Chunk.empty)
     def costs(runId: RunId): IO[StoreError, Chunk[Money]] = ZIO.succeed(Chunk.empty)
+    // Remembers nothing, so a required gate is always `Pending`, nothing can be decided
+    // (`NoSuchGate`), and a run that suspends here can never resume. There is no lease to contend
+    // for, so every claim is granted.
+    def evaluateGate(
+        runId: RunId,
+        gate: NodeId,
+        attempt: Attempt,
+        required: Boolean,
+        at: java.time.Instant
+    ): IO[StoreError, GateState] =
+      ZIO.succeed(
+        GateState(
+          runId,
+          gate,
+          attempt,
+          if required then GateStatus.Pending else GateStatus.NotRequired,
+          at,
+          None,
+          None,
+          None
+        )
+      )
+    def gateState(
+        runId: RunId,
+        gate: NodeId,
+        attempt: Attempt
+    ): IO[StoreError, Option[GateState]] = ZIO.none
+    def pendingGates(runId: RunId): IO[StoreError, Chunk[GateState]] = ZIO.succeed(Chunk.empty)
+    def decideGate(
+        runId: RunId,
+        gate: NodeId,
+        attempt: Attempt,
+        decision: Decision,
+        decidedBy: String,
+        reason: Option[String],
+        at: java.time.Instant
+    ): IO[StoreError, Decide] = ZIO.succeed(Decide.NoSuchGate)
+    def gateDecisions(runId: RunId): IO[StoreError, Chunk[GateDecisionRecord]] =
+      ZIO.succeed(Chunk.empty)
+    def claimRun(runId: RunId, holder: String, lease: Duration): IO[StoreError, Claim] =
+      ZIO.succeed(Claim.Acquired(0L))
+    def renewRun(runId: RunId, token: Long, lease: Duration): IO[StoreError, Renewal] =
+      ZIO.succeed(Renewal.Renewed)
+    def releaseRun(runId: RunId, token: Long): IO[StoreError, Unit] = ZIO.unit
 
   val noneLayer: ULayer[CheckpointStore] = ZLayer.succeed(none)

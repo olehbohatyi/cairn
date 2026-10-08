@@ -18,7 +18,7 @@ import zio.*
  * attempt record means "this much was spent trying", see `AttemptRecord` - they just share a lock.)
  */
 final class InMemoryStore(state: Ref[InMemoryStore.State]) extends CheckpointStore:
-  import InMemoryStore.{Key, State}
+  import InMemoryStore.{Key, Lease}
 
   def get(runId: RunId, nodeId: NodeId, attempt: Attempt): IO[StoreError, Option[Checkpoint]] =
     state.get.map(_.checkpoints.get(Key(runId, nodeId, attempt)))
@@ -55,11 +55,14 @@ final class InMemoryStore(state: Ref[InMemoryStore.State]) extends CheckpointSto
   def delete(runId: RunId): IO[StoreError, Unit] =
     state.update { s =>
       // The rebind audit rows stay: see `CheckpointStore.rebindHistory`.
-      State(
-        s.checkpoints.filterNot { case (k, _) => k.runId == runId },
-        s.attempts.filterNot(_.runId == runId),
-        s.bindings - runId,
-        s.rebinds
+      // The audit rows (`rebinds`, `decisions`) stay, and `nextToken` is never reset, so a lease
+      // token taken before a delete cannot name a lease taken after it.
+      s.copy(
+        checkpoints = s.checkpoints.filterNot { case (k, _) => k.runId == runId },
+        attempts = s.attempts.filterNot(_.runId == runId),
+        bindings = s.bindings - runId,
+        gates = s.gates.filterNot { case (k, _) => k.runId == runId },
+        leases = s.leases - runId
       )
     }
 
@@ -115,6 +118,111 @@ final class InMemoryStore(state: Ref[InMemoryStore.State]) extends CheckpointSto
   def rebindHistory(runId: RunId): IO[StoreError, Chunk[RebindRecord]] =
     state.get.map(_.rebinds.filter(_.runId == runId))
 
+  def evaluateGate(
+      runId: RunId,
+      gate: NodeId,
+      attempt: Attempt,
+      required: Boolean,
+      at: java.time.Instant
+  ): IO[StoreError, GateState] =
+    state.modify { s =>
+      val key = Key(runId, gate, attempt)
+      s.gates.get(key) match
+        case Some(existing) => (existing, s)
+        case None =>
+          val created = GateState(
+            runId,
+            gate,
+            attempt,
+            if required then GateStatus.Pending else GateStatus.NotRequired,
+            at,
+            None,
+            None,
+            None
+          )
+          (created, s.copy(gates = s.gates.updated(key, created)))
+    }
+
+  def gateState(runId: RunId, gate: NodeId, attempt: Attempt): IO[StoreError, Option[GateState]] =
+    state.get.map(_.gates.get(Key(runId, gate, attempt)))
+
+  def pendingGates(runId: RunId): IO[StoreError, Chunk[GateState]] =
+    state.get.map { s =>
+      Chunk.fromIterable(
+        s.gates.values.filter(g => g.runId == runId && g.status == GateStatus.Pending)
+      )
+    }
+
+  def decideGate(
+      runId: RunId,
+      gate: NodeId,
+      attempt: Attempt,
+      decision: Decision,
+      decidedBy: String,
+      reason: Option[String],
+      at: java.time.Instant
+  ): IO[StoreError, Decide] =
+    state.modify { s =>
+      val key = Key(runId, gate, attempt)
+      s.gates.get(key) match
+        case None => (Decide.NoSuchGate, s)
+        case Some(current) if current.status != GateStatus.Pending =>
+          (Decide.AlreadyDecided(current), s)
+        case Some(current) =>
+          val decided = current.copy(
+            status = if decision == Decision.Grant then GateStatus.Granted else GateStatus.Denied,
+            decidedAt = Some(at),
+            decidedBy = Some(decidedBy),
+            reason = reason
+          )
+          val record = GateDecisionRecord(runId, gate, attempt, decision, decidedBy, reason, at)
+          (
+            Decide.Decided,
+            s.copy(gates = s.gates.updated(key, decided), decisions = s.decisions :+ record)
+          )
+    }
+
+  def gateDecisions(runId: RunId): IO[StoreError, Chunk[GateDecisionRecord]] =
+    state.get.map(_.decisions.filter(_.runId == runId))
+
+  def claimRun(runId: RunId, holder: String, lease: Duration): IO[StoreError, Claim] =
+    Clock.instant.flatMap { now =>
+      state.modify { s =>
+        s.leases.get(runId) match
+          case Some(held) if now.isBefore(held.expiresAt) =>
+            (Claim.Busy(held.holder, held.expiresAt), s)
+          case _ =>
+            val token = s.nextToken + 1
+            (
+              Claim.Acquired(token),
+              s.copy(
+                leases = s.leases.updated(runId, Lease(holder, token, now.plus(lease))),
+                nextToken = token
+              )
+            )
+      }
+    }
+
+  def renewRun(runId: RunId, token: Long, lease: Duration): IO[StoreError, Renewal] =
+    Clock.instant.flatMap { now =>
+      state.modify { s =>
+        s.leases.get(runId) match
+          case Some(held) if held.token == token =>
+            (
+              Renewal.Renewed,
+              s.copy(leases = s.leases.updated(runId, held.copy(expiresAt = now.plus(lease))))
+            )
+          case _ => (Renewal.Lost, s)
+      }
+    }
+
+  def releaseRun(runId: RunId, token: Long): IO[StoreError, Unit] =
+    state.update { s =>
+      s.leases.get(runId) match
+        case Some(held) if held.token == token => s.copy(leases = s.leases - runId)
+        case _ => s
+    }
+
   def recordAttempt(record: AttemptRecord): IO[StoreError, Unit] =
     state.update(s => s.copy(attempts = s.attempts :+ record))
 
@@ -128,19 +236,26 @@ final class InMemoryStore(state: Ref[InMemoryStore.State]) extends CheckpointSto
     }
 
 object InMemoryStore:
+  final private[store] case class Lease(holder: String, token: Long, expiresAt: java.time.Instant)
+
   final private[store] case class Key(runId: RunId, nodeId: NodeId, attempt: Attempt)
 
   final private[store] case class State(
       checkpoints: Map[Key, Checkpoint],
       attempts: Chunk[AttemptRecord],
       bindings: Map[RunId, Bound],
-      rebinds: Chunk[RebindRecord]
+      rebinds: Chunk[RebindRecord],
+      gates: Map[Key, GateState],
+      decisions: Chunk[GateDecisionRecord],
+      leases: Map[RunId, Lease],
+      nextToken: Long
   ):
     def hasRun(runId: RunId): Boolean =
       checkpoints.keys.exists(_.runId == runId) || attempts.exists(_.runId == runId)
 
   private[store] object State:
-    val empty: State = State(Map.empty, Chunk.empty, Map.empty, Chunk.empty)
+    val empty: State =
+      State(Map.empty, Chunk.empty, Map.empty, Chunk.empty, Map.empty, Chunk.empty, Map.empty, 0L)
 
   /**
    * Returns `CheckpointStore`, not `InMemoryStore` - deliberately unchanged from before this turn's

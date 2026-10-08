@@ -9,4 +9,5 @@ import zio.test.*
  */
 object InMemoryContractSpec extends ZIOSpecDefault:
   def spec =
-    (CheckpointStoreContract.tests + RunBindingContract.tests).provideShared(InMemoryStore.layer)
+    (CheckpointStoreContract.tests + RunBindingContract.tests + GateContract.tests)
+      .provideShared(InMemoryStore.layer)

@@ -12,5 +12,5 @@ import zio.test.*
  */
 object PostgresContractSpec extends ZIOSpecDefault:
   def spec =
-    (CheckpointStoreContract.tests + RunBindingContract.tests)
+    (CheckpointStoreContract.tests + RunBindingContract.tests + GateContract.tests)
       .provideShared(PostgresTestSupport.containerAndStore)

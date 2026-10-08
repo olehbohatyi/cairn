@@ -558,7 +558,8 @@ object RunBindingContract:
     suite("all operations together")(
       test("a mix of every operation over a few runs, from 12 fibers, completes with no error") {
         // 12 fibers, 150 operations each, over 3 runs, drawing from bind, read, rebind, adopt, delete,
-        // commit and history. Every operation takes the same per-run lock at most once and never
+        // commit, history, and every gate and lease operation. Every operation takes the same
+        // per-run lock at most once and never
         // calls another locked operation, so none should wait on another it holds. A deadlock would
         // surface as a store error (Postgres aborts one side) or as the timeout. `AlreadyCommitted`
         // is the one expected error: two fibers committing the same key.
@@ -567,7 +568,7 @@ object RunBindingContract:
           def operation: UIO[Option[StoreError]] =
             for
               r <- Random.nextIntBounded(runs.size)
-              kind <- Random.nextIntBounded(7)
+              kind <- Random.nextIntBounded(15)
               t <- Random.nextIntBounded(4)
               run = runs(r)
               result <- (kind match
@@ -580,7 +581,19 @@ object RunBindingContract:
                   store.commit(checkpoint(run, s"n$t")).catchSome {
                     case _: StoreError.AlreadyCommitted => ZIO.unit
                   }
-                case _ => store.rebindHistory(run).unit
+                case 6 => store.rebindHistory(run).unit
+                case 7 =>
+                  store.evaluateGate(run, NodeId(s"g$t"), Attempt.first, t % 2 == 0, t1).unit
+                case 8 =>
+                  store
+                    .decideGate(run, NodeId(s"g$t"), Attempt.first, Decision.Grant, "mix", None, t1)
+                    .unit
+                case 9 => store.pendingGates(run).unit
+                case 10 => store.gateDecisions(run).unit
+                case 11 => store.claimRun(run, s"pod-$t", 1.second).unit
+                case 12 => store.renewRun(run, t.toLong, 1.second).unit
+                case 13 => store.releaseRun(run, t.toLong)
+                case _ => store.gateState(run, NodeId(s"g$t"), Attempt.first).unit
               ).either
             yield result.left.toOption
           ZIO
