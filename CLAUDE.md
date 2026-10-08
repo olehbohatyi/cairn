@@ -608,8 +608,8 @@ Recorded at the code that would change, not just here.
   (`FingerprintSpec`, one-node `Gate` literal), so that change touches it too.
 - **Storage-schema stamp: BUILT (`store-postgres`).** `cairn_schema_version`
   holds one row, enforced by a `BOOLEAN PRIMARY KEY CHECK`, with the version
-  this build writes (`PostgresStore.SchemaVersion`, now 4: see the verdict-key
-  and graph-identity bullets). `migrate` reads it under the advisory lock and
+  this build writes (`PostgresStore.SchemaVersion`, now 5: see the verdict-key,
+  graph-identity and Gate bullets). `migrate` reads it under the advisory lock and
   decides before running any DDL (`PostgresStore.decide`, pure, tested offline):
   no stamp and no tables creates and stamps; this
   build's stamp proceeds as before; any other stamp, or tables with no stamp,
@@ -787,10 +787,11 @@ Recorded at the code that would change, not just here.
   runs. A checkpoint commit overlapping the first bind gives `Fresh` (bind first)
   or `Orphaned` (commit first), both valid; with the lock the commit wins almost
   always (1999 to 1 in 2000), without it about evenly (1066 to 934).
-  `PostgresStore.SchemaVersion` is 4 (3 added `cairn_run`; 4 added the graph
+  `PostgresStore.SchemaVersion` is 5 (3 added `cairn_run`; 4 added the graph
   name and version columns and `cairn_run_rebind`, which `CREATE TABLE IF NOT
-  EXISTS` cannot add to an existing table), so a database an earlier build
-  created is rejected at startup and not left to fail on its first run.
+  EXISTS` cannot add to an existing table; 5 added the gate and lease tables),
+  so a database an earlier build created is rejected at startup and not left to
+  fail on its first run.
 
   The rebind and adopt operations were raced against real Postgres before their
   lock was written, 5000 races each, with bind and delete keeping theirs. What
@@ -908,8 +909,9 @@ Recorded at the code that would change, not just here.
   recorded the same way, under its derived key. `listAttempts` reads them back;
   replay logic does not consume them, but a `Budget` counts their cost, through
   `CheckpointStore.costs`. `CheckpointStore` was seven methods then, not four,
-  and is twelve now (`bindRun` and `runBinding` came with the graph guard,
-  `rebindRun`, `adoptOrphan` and `rebindHistory` with its way past); the README's
+  and is twenty now (`bindRun` and `runBinding` came with the graph guard,
+  `rebindRun`, `adoptOrphan` and `rebindHistory` with its way past, and eight with
+  gates and leases); the README's
   method count and "afternoon" line are kept to match.
 - **`Spend` accumulation assumes single-currency pricing: FIXED as a typed
   failure; construction-time validation not possible today.** `Money.+` and
@@ -963,7 +965,7 @@ Recorded at the code that would change, not just here.
   drops the table - a harder failure than "wrong data," but a louder and
   safer one.
   Since the schema stamp (its bullet is above), that database is rejected at
-  startup with `StoreError.SchemaMismatch(None, 4)`, tested against the old
+  startup with `StoreError.SchemaMismatch(None, 5)`, tested against the old
   `cost_cents` shape, and left untouched. The stamp also rejects every
   database an earlier build created, correct shape included: they have tables
   and no stamp. Drop them; nothing is deployed.
@@ -1119,8 +1121,9 @@ Recorded at the code that would change, not just here.
   `accept` or `judge` calls a model, but no longer a hole when one does. Not
   covered: a judge that times out after reporting spend, where the spend before
   the interrupt is read back but no test asserts it.
-- **`Gate` and suspension: Outcome threaded (Week 5, step a); the rest is design,
-  not built.** `Interpreter` now returns an internal `Outcome`, `Done(value)` or
+- **`Gate` and suspension: Outcome threaded (step a) and the gate store built
+  (step b); the interpreter (step c) and docs (step d) are not.** `Interpreter` now
+  returns an internal `Outcome`, `Done(value)` or
   `Held(at)`, through `Seq`, `FanOut`, `Loop` and `Verify`; nothing in the public
   API can produce a `Held` yet. Dependencies that step (c) must close, so they
   cannot be left behind:
@@ -1147,3 +1150,72 @@ Recorded at the code that would change, not just here.
     is a number to measure when the claim step is built, and the idempotency key
     is a mitigation only for callers who pass it through; nothing in cairn forces
     them to.
+
+  Built in step (b), in `CheckpointStore` (twenty methods now) and both stores:
+  - Gate state, `cairn_gate`, primary key `(run, gate position, attempt)`, the
+    position being the Path-encoded key checkpoints use. `evaluateGate` is
+    write-once and authoritative: the first call stores `Pending` or
+    `NotRequired` and every later call returns what is stored whatever `required`
+    says, so an edited `when` changes nothing for an evaluation already made.
+    `decideGate` is a compare-and-swap from `Pending` with an audit row in the
+    same step, and returns a value for a lost race (`Decide.AlreadyDecided`,
+    `NoSuchGate`) as `rebindRun` does. `Granted` and `Denied` are terminal:
+    recovery from a
+    denial is `delete`, and a denial inside a `Loop` does not retry. `decidedBy`
+    is recorded and never verified; the guarantee is that the library will not
+    continue without a recorded decision, not that an authorised person made it.
+    A CHECK requires `decided_at` and `decided_by` for exactly the two decided
+    statuses.
+  - Audit, `cairn_gate_decision`: append-only, no foreign key, outlives `delete`
+    and is read by nothing that decides. `delete` removes gate state and the
+    lease, so an approval given before a delete is not inherited by a restarted
+    run (tested).
+  - The lease is on the run, `cairn_run_lease`, not a `Resuming` status on a gate
+    row: a run can have several gates, and a status left by a crashed holder
+    would need expiry to undo anyway. The token comes from one sequence, so it is
+    unique and increasing across runs and survives `delete`: a token taken before
+    a delete cannot renew a lease taken after it (tested). Expiry uses the store's
+    clock (Postgres `clock_timestamp()`, ZIO's `Clock` in memory), never the
+    caller's, so `claimRun` and `renewRun` take no instant. `renewRun` extends the
+    lease its token names, expired or not, unless someone took it over.
+  - `CheckpointStore.none` answers `Pending` for a required gate, remembers
+    nothing and decides nothing (`NoSuchGate`), so a run that suspends on it can
+    never resume; every claim is granted. Pinned in `NoneStoreGateSpec`.
+  - Races, real Postgres, 5000 each (1000 where a lease must expire), one side
+    delayed 1 to 8 ms in two of three runs so both orders occur. Without a lock on
+    any gate or lease operation: decide against decide (2537 / 2463), decide
+    against claim, claim against claim over a free run and over an expired one,
+    evaluate against evaluate with different answers, renew against a takeover of
+    an expired lease (641 / 359) and the delete pairs (decide against delete 3970
+    / 1030, evaluate against delete 3741 / 1259, claim against delete 4019 / 981,
+    renew against delete 4242 / 758) showed 0 anomalies. Evaluate against decide
+    showed 699 (14%): `decideGate` returned `AlreadyDecided` for a gate that was
+    still `Pending`, because its `UPDATE` ran before the evaluation committed and
+    its `SELECT` after (1173 and 1750 of 5000 with less jitter). Both now take the
+    per-run lock, and with it all eleven measurements showed 0 anomalies, evaluate
+    against decide splitting 2485 / 2515. Removing either lock alone fails the
+    contract's evaluate-versus-decide test, 3 of 3 runs each. Rate bounds are the
+    usual: 0 in 5000 with both orders occurring is about 0.06% at 95%. Evaluate
+    against delete has no anomaly a final state can show (a gate row after a
+    delete is a valid orphan only if the evaluation came second, and the lock
+    orders them, not the validity), so its 0 is about the pre-existing row and
+    the checkpoint. `claimRun`, `renewRun` and `releaseRun` take no lock because
+    no pair showed an anomaly without one, the same standing as `rebindRun`'s lock
+    but the other way round: unproven either way, and a lock would cost a round
+    trip per heartbeat.
+  - Not measured: a claim racing a gate-bearing `Interpreter.run` (there is no
+    such run until step c), and the longest stall a holder survives (there is no
+    heartbeat until step c).
+  - Cost, one connection, real Postgres, a container on the same host, median of
+    7 trials of 300 calls: `claimRun` 2.08 ms (1.94 to 2.51), `renewRun` 1.04
+    (0.94 to 1.16), `releaseRun` of a token that matches nothing 0.87,
+    `evaluateGate` 2.93 (2.64 to 3.26), `decideGate` 3.79 (3.64 to 4.36),
+    `gateState` 1.05.
+  - Verified by `GateContract` (30 tests, run against both stores), the 12-fiber
+    mix test extended to every gate and lease operation (fails with `deadlock
+    detected` when `evaluateGate` and `decideGate` are made to take a second run's
+    lock), and `NoneStoreGateSpec` (3). The `Gate` case for `PositionDriftSpec` is
+    a step (c) dependency, with the fingerprint's `gate` line already pinned.
+  - Open for sign-off: `GraphError.AwaitingApproval` is a seventh case (approved);
+    a `resume` that finds the lease held needs a typed result, `RunBusy`, which is
+    another new case and is not yet decided.

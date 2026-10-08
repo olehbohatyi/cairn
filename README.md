@@ -141,15 +141,20 @@ suite runs in milliseconds, costs nothing, and is deterministic.
 | `cairn-store-postgres` | Postgres over JDBC | the default |
 | `cairn-store-dbos` | [DBOS](https://github.com/dbos-inc) via `dbos4s` | teams already running DBOS |
 
-`CheckpointStore` is a twelve-method trait — `get`/`commit`/`list`/`delete` for
+`CheckpointStore` is a twenty-method trait — `get`/`commit`/`list`/`delete` for
 checkpoints, `recordAttempt`/`listAttempts` for the audit trail of what a failed
 attempt cost, `costs` for what a budget sums, `bindRun`/`runBinding` for the
 binding of a run to its graph, which is what stops a renamed node under a reused
-`RunId` from running and billing again, and `rebindRun`/`adoptOrphan`/
-`rebindHistory` for the audited way an operator moves that binding. Writing one is a small job with one hard
-part: `bindRun` must be a single atomic decision, and `delete` atomic with it. The
-contracts in `store-postgres`'s tests, races included, are what check exactly that
-for the stores in this repository.
+`RunId` from running and billing again, `rebindRun`/`adoptOrphan`/`rebindHistory`
+for the audited way an operator moves that binding, and eight for approval gates:
+`evaluateGate`/`gateState`/`pendingGates`/`decideGate`/`gateDecisions` for the
+write-once evaluation of a gate and the compare-and-swap that decides it, and
+`claimRun`/`renewRun`/`releaseRun` for the lease that keeps two processes from
+resuming one run. Writing one is not a small job: `bindRun` must be a single
+atomic decision, `decideGate` must never report a pending gate as already decided,
+a lease must be timed by the store's own clock, and `delete` must be atomic with
+all of it. The contracts in `store-postgres`'s tests, races included, are what
+check exactly that for the stores in this repository.
 
 ## Relationship to other tools
 
