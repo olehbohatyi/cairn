@@ -251,7 +251,8 @@ object InMemoryStore:
       nextToken: Long
   ):
     def hasRun(runId: RunId): Boolean =
-      checkpoints.keys.exists(_.runId == runId) || attempts.exists(_.runId == runId)
+      checkpoints.keys.exists(_.runId == runId) || attempts.exists(_.runId == runId) ||
+        gates.keys.exists(_.runId == runId)
 
   private[store] object State:
     val empty: State =

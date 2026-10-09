@@ -33,6 +33,19 @@ object GateContract:
   private def checkpoint(runId: RunId, nodeId: String): Checkpoint =
     Checkpoint(runId, NodeId(nodeId), Attempt.first, intSchema.toDynamic(1), None, None, t0)
 
+  private def bound(text: String): Bound = Bound(text, None)
+
+  /** Races a and b, delaying one side by up to 4 ms in two of three runs so both orders occur. */
+  private def racing[A, B](a: ZIO[Any, Any, A], b: ZIO[Any, Any, B]) =
+    for
+      mode <- Random.nextIntBounded(3)
+      d <- Random.nextIntBounded(4).map(_ + 1)
+      out <- mode match
+        case 1 => (ZIO.sleep(d.millis) *> a).zipPar(b)
+        case 2 => a.zipPar(ZIO.sleep(d.millis) *> b)
+        case _ => a.zipPar(b)
+    yield out
+
   private val Races = 1000
   private val Lease = 150.millis
   private val PastLease = 300.millis
@@ -329,7 +342,81 @@ object GateContract:
         }
       }
     ),
+    suite("orphans")(
+      test("a run that has only a gate row is Orphaned, and nothing is bound") {
+        val run = RunId("o-gate-only")
+        withStore { store =>
+          for
+            _ <- store.evaluateGate(run, g, a0, required = false, t0)
+            result <- store.bindRun(run, bound("fp"))
+            binding <- store.runBinding(run)
+          yield assertTrue(result == Binding.Orphaned, binding.isEmpty)
+        }
+      },
+      test("adoptOrphan adopts a run that has only a gate row") {
+        val run = RunId("o-adopt")
+        withStore { store =>
+          for
+            _ <- store.evaluateGate(run, g, a0, required = true, t0)
+            result <- store.adoptOrphan(run, bound("fp"), "operator", t1)
+          yield assertTrue(result == Adoption.Adopted)
+        }
+      },
+      test("a gate evaluated after its run was deleted blocks a restart until deleted again") {
+        val run = RunId("o-zombie")
+        withStore { store =>
+          for
+            _ <- store.bindRun(run, bound("fp"))
+            _ <- store.evaluateGate(run, g, a0, required = true, t0)
+            _ <- store.delete(run)
+            // the zombie, still executing the deleted run, reaches its gate and says "not required"
+            _ <- store.evaluateGate(run, g, a0, required = false, t0)
+            restart <- store.bindRun(run, bound("fp"))
+            _ <- store.delete(run)
+            fresh <- store.bindRun(run, bound("fp"))
+            evaluated <- store.evaluateGate(run, g, a0, required = true, t1)
+          yield assertTrue(
+            // refused, not Fresh: the restarted run would otherwise inherit NotRequired
+            restart == Binding.Orphaned,
+            fresh == Binding.Fresh,
+            evaluated.status == GateStatus.Pending
+          )
+        }
+      },
+      test("evaluating racing delete, then binding: Orphaned exactly when the gate row survived") {
+        withStore { store =>
+          ZIO
+            .foreach(0 until Races) { i =>
+              val run = RunId(s"o-race-$i")
+              for
+                _ <- store.bindRun(run, bound("fp"))
+                _ <- store.evaluateGate(run, g, a0, required = true, t0)
+                _ <- racing(
+                  store.evaluateGate(run, NodeId("late"), a0, required = false, t0),
+                  store.delete(run)
+                )
+                row <- store.gateState(run, NodeId("late"), a0)
+                result <- store.bindRun(run, bound("fp"))
+                old <- store.gateState(run, g, a0)
+              yield old.isEmpty && (
+                (row.isDefined && result == Binding.Orphaned) ||
+                  (row.isEmpty && result == Binding.Fresh)
+              )
+            }
+            .map(all => assertTrue(all.forall(identity)))
+        }
+      }
+    ) @@ TestAspect.withLiveClock,
     suite("leases")(
+      test("a second claim under the same holder name is still Busy: only the token is liveness") {
+        val run = RunId("l-same-holder")
+        withStore { store =>
+          for
+            first <- store.claimRun(run, "pod", 10.seconds)
+            second <- store.claimRun(run, "pod", 10.seconds)
+          yield assertTrue(first.isInstanceOf[Claim.Acquired], second.isInstanceOf[Claim.Busy])
+        }
+      },
       test("a free run is claimed, and a second claim is Busy with the holder and expiry") {
         val run = RunId("l-busy")
         withStore { store =>

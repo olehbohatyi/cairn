@@ -182,9 +182,10 @@ enum Binding:
   case Existing(bound: Bound)
 
   /**
-   * The run has checkpoints or attempt records but no binding, so there is nothing to compare the
-   * graph with. Nothing was written: adopting the current graph would make the guard skippable for
-   * any run whose binding was lost.
+   * The run has checkpoints, attempt records or gate rows but no binding, so there is nothing to
+   * compare the graph with. Nothing was written: adopting the current graph would make the guard
+   * skippable for any run whose binding was lost. Gate rows count because a zombie that evaluates a
+   * gate after its run was deleted would otherwise leave a row that a restarted run inherits.
    */
   case Orphaned
 

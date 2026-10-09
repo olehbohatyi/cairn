@@ -126,6 +126,7 @@ final class PostgresStore private (ds: DataSource) extends CheckpointStore:
         setOptString(ps, 4, offer.version.map(_.version))
         ps.setString(5, runId.value)
         ps.setString(6, runId.value)
+        ps.setString(7, runId.value)
         ps.executeUpdate()
       }
       if inserted == 1 then Right(Binding.Fresh)
@@ -204,6 +205,7 @@ final class PostgresStore private (ds: DataSource) extends CheckpointStore:
         setOptString(ps, 4, replacement.version.map(_.version))
         ps.setString(5, runId.value)
         ps.setString(6, runId.value)
+        ps.setString(7, runId.value)
         ps.executeUpdate()
       }
       if inserted == 1 then
@@ -251,11 +253,12 @@ final class PostgresStore private (ds: DataSource) extends CheckpointStore:
    *
    * Takes the per-run lock, and needs it together with `decideGate`: removing it from either one is
    * enough to expose the race. Measured against real Postgres without it, 699 of 5000
-   * evaluate-versus-decide races (1173 and 1750 of 5000 with less jitter) made `decideGate` return
-   * `AlreadyDecided` for a gate that was still `Pending`: its `UPDATE` ran before the evaluation
-   * committed and its following `SELECT` after. With the lock, 0 of 5000, both orders occurring
-   * evenly. No other gate or lease pair showed an anomaly without a lock (see CLAUDE.md), so
-   * `claimRun`, `renewRun` and `releaseRun` take none, which saves a round trip per heartbeat.
+   * evaluate-versus-decide races with 1 to 8 ms of jitter (1173 with 1 ms, and 1777, 1694 and 1750
+   * with none, in three runs) made `decideGate` return `AlreadyDecided` for a gate that was still
+   * `Pending`: its `UPDATE` ran before the evaluation committed and its following `SELECT` after.
+   * With the lock, 0 of 5000, both orders occurring evenly. No other gate or lease pair showed an
+   * anomaly without a lock (see CLAUDE.md), so `claimRun`, `renewRun` and `releaseRun` take none,
+   * which saves a round trip per heartbeat.
    */
   def evaluateGate(
       runId: RunId,
@@ -285,9 +288,12 @@ final class PostgresStore private (ds: DataSource) extends CheckpointStore:
         ps.executeUpdate()
       }
       if inserted == 1 then Right(proposed)
-      // A row that is gone again by now was deleted with its run in between: as if this
-      // evaluation had come first.
-      else selectGate(conn, runId, gate, attempt).map(_.getOrElse(proposed))
+      // The stored row is the answer. `delete` takes the same lock, so a conflicting row cannot
+      // be gone by now; if it is, something else is wrong and the proposal must not stand in.
+      else
+        selectGate(conn, runId, gate, attempt).flatMap(
+          _.toRight(StoreError.Backend("gate row missing after a conflicting insert"))
+        )
     }.flatMap(ZIO.fromEither(_))
 
   def gateState(runId: RunId, gate: NodeId, attempt: Attempt): IO[StoreError, Option[GateState]] =
@@ -781,13 +787,15 @@ object PostgresStore:
       "SELECT ?, ?, ?, ?, now() " +
       "WHERE NOT EXISTS (SELECT 1 FROM cairn_checkpoint WHERE run_id = ?) " +
       "AND NOT EXISTS (SELECT 1 FROM cairn_attempt WHERE run_id = ?) " +
+      "AND NOT EXISTS (SELECT 1 FROM cairn_gate WHERE run_id = ?) " +
       "ON CONFLICT (run_id) DO NOTHING"
 
   private val AdoptInsert =
     "INSERT INTO cairn_run (run_id, fingerprint, graph_name, graph_version, bound_at) " +
       "SELECT ?, ?, ?, ?, now() " +
       "WHERE (EXISTS (SELECT 1 FROM cairn_checkpoint WHERE run_id = ?) " +
-      "OR EXISTS (SELECT 1 FROM cairn_attempt WHERE run_id = ?)) " +
+      "OR EXISTS (SELECT 1 FROM cairn_attempt WHERE run_id = ?) " +
+      "OR EXISTS (SELECT 1 FROM cairn_gate WHERE run_id = ?)) " +
       "ON CONFLICT (run_id) DO NOTHING"
 
   private val RebindUpdate =
