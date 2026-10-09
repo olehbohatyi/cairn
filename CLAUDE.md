@@ -1121,28 +1121,41 @@ Recorded at the code that would change, not just here.
   `accept` or `judge` calls a model, but no longer a hole when one does. Not
   covered: a judge that times out after reporting spend, where the spend before
   the interrupt is read back but no test asserts it.
-- **`Gate` and suspension: Outcome threaded (step a) and the gate store built
-  (step b); the interpreter (step c) and docs (step d) are not.** `Interpreter` now
-  returns an internal `Outcome`, `Done(value)` or
-  `Held(at)`, through `Seq`, `FanOut`, `Loop` and `Verify`; nothing in the public
-  API can produce a `Held` yet. Dependencies that step (c) must close, so they
-  cannot be left behind:
-  - `Interpreter.holdAfter`, a `private[cairn]` `FiberRef` that makes an `Effect`
-    report `Held` after it commits, exists only because the ADT has no node that
-    holds. It is deleted in (c), and `HeldPropagationSpec` is moved onto a real
-    `Gate` in the same change.
-  - The public `run` meets a `Held` with `notYetInterpreted`, a defect. That is
-    unreachable today only because nothing but the seam produces one; (c) replaces
-    it with `AwaitingApproval`, and until then no public API can reach it.
-  - Semantics, pinned in `HeldPropagationSpec` (9 tests): a held `Seq` left runs
-    nothing after it; a `Loop` body that is held runs no `accept` and does not
-    advance the attempt, so a resume recomputes the same attempt; a `Verify`
-    inner that is held calls no judge; a `FanOut` with a held branch lets the
-    other branches finish and checkpoint, does not join, and reports every held
-    position in branch index order (not completion or string order). That last
-    guarantee holds only when no branch fails first: a failing branch still wins,
-    and `foreachPar` interrupts its siblings, so a held or slow sibling's work is
-    checkpointed only if it finished before the failure.
+- **`Gate` and suspension: Outcome threaded (a), the gate store built (b), the
+  interpreter's `Gate` built (c, steps 1 and 2); the lease, heartbeat and `resume`
+  (c, step 3), the stall measurement and the final docs are not.** `Interpreter`
+  returns an internal `Outcome`, `Done(value)` or `Held(at)`, where `at` is a
+  `HeldGate(key, segments, attempt, since)` taken from the gate evaluation this run
+  read back from the store, never rebuilt from `pendingGates` (which can list rows
+  for gates a rebind removed). A `Gate` runs its inner node under its own id, then
+  reads the stored evaluation or makes one: `when` is called only when none is
+  stored, so never on a replay, and an edit to it between suspend and resume
+  changes nothing for a gate already evaluated. `NotRequired` and `Granted` pass
+  the output on, `Pending` holds, `Denied` fails with `ApprovalDenied`. A gate
+  holds nothing while held: no fiber, thread or lease (invariant #6).
+  `runOrSuspend` returns `Left(Suspended)` naming the gates, and `run` fails the
+  same condition with `GraphError.AwaitingApproval`. Closed in step 2: the
+  `Interpreter.holdAfter` test seam is deleted (a search for it comes back empty),
+  the `notYetInterpreted` placeholder is gone, and `HeldPropagationSpec` (10
+  tests) runs on real gates.
+  - Semantics, pinned in `HeldPropagationSpec` and `GateSpec` (9 tests): a held
+    `Seq` left runs nothing after it; a `Loop` body that is held runs no `accept`
+    and does not advance the attempt, and a resume iterates again from attempt 0,
+    replaying every earlier body and verdict, to the same attempt; a `Verify` inner
+    that is held calls no judge; an outer gate is not evaluated while the gate
+    inside it holds; a denial inside a `Loop` does not retry the body; a `FanOut`
+    with a held branch lets the other branches finish and checkpoint, does not
+    join, and reports every held position in branch index order (not completion or
+    string order). That last guarantee holds only when no branch fails first: a
+    failing branch still wins, and `foreachPar` interrupts its siblings, so a held
+    or slow sibling's work is checkpointed only if it finished before the failure.
+  - Positions. A gate's key is `path.qualify(gate id)` and its inner node's
+    checkpoint is `<gate>/<inner>`, so wrapping an existing node in a `Gate` (or
+    unwrapping it) moves its key: it re-runs and re-bills, needs a rebind first
+    under the graph guard, and its approval starts over. `PositionDriftSpec` checks
+    the gate keys against `Path.walk`, and that a held gate's `segments` are the
+    position its `gate` line in the fingerprint carries, through the one renderer
+    `Fingerprint.positionText`.
   - Resume overlap. A lease on a resumed run takes a heartbeat; a holder that
     stalls past its lease overlaps the next holder and both can run, and bill, the
     same uncommitted nodes. Writes are write-once per key, so state is not
