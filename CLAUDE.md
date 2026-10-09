@@ -117,8 +117,8 @@ the pending approval, hence `Either[Suspended, O]` in the success channel.
 Getting this wrong forces a painful refactor later.
 
 On `run`, which returns `O` and so has no value to give for a held gate, the same
-condition is a typed failure, `GraphError.AwaitingApproval`, a seventh case
-carrying the same data as `Suspended` (see "Gate and suspension" in Open
+condition is a typed failure, `GraphError.AwaitingApproval`, the eighth case
+(`BudgetCurrencyMismatch` is the seventh), carrying the same data as `Suspended` (see "Gate and suspension" in Open
 decisions). `Suspended` remains a success value on `runOrSuspend`.
 
 ## Checkpoint contract
@@ -1156,16 +1156,16 @@ Recorded at the code that would change, not just here.
     position being the Path-encoded key checkpoints use. `evaluateGate` is
     write-once and authoritative: the first call stores `Pending` or
     `NotRequired` and every later call returns what is stored whatever `required`
-    says, so an edited `when` changes nothing for an evaluation already made.
-    `decideGate` is a compare-and-swap from `Pending` with an audit row in the
-    same step, and returns a value for a lost race (`Decide.AlreadyDecided`,
-    `NoSuchGate`) as `rebindRun` does. `Granted` and `Denied` are terminal:
-    recovery from a
-    denial is `delete`, and a denial inside a `Loop` does not retry. `decidedBy`
-    is recorded and never verified; the guarantee is that the library will not
-    continue without a recorded decision, not that an authorised person made it.
-    A CHECK requires `decided_at` and `decided_by` for exactly the two decided
-    statuses.
+    says, so an edited `when` changes nothing for an evaluation already made. A
+    conflicting insert that finds no row afterwards is `StoreError.Backend`, never
+    the caller's proposal. `decideGate` is a compare-and-swap from `Pending` with
+    an audit row in the same step, and returns a value for a lost race
+    (`Decide.AlreadyDecided`, `NoSuchGate`) as `rebindRun` does. `Granted` and
+    `Denied` are terminal: recovery from a denial is `delete`, and a denial inside
+    a `Loop` does not retry. `decidedBy` is recorded and never verified; the
+    guarantee is that the library will not continue without a recorded decision,
+    not that an authorised person made it. A CHECK requires `decided_at` and
+    `decided_by` for exactly the two decided statuses.
   - Audit, `cairn_gate_decision`: append-only, no foreign key, outlives `delete`
     and is read by nothing that decides. `delete` removes gate state and the
     lease, so an approval given before a delete is not inherited by a restarted
@@ -1177,32 +1177,63 @@ Recorded at the code that would change, not just here.
     a delete cannot renew a lease taken after it (tested). Expiry uses the store's
     clock (Postgres `clock_timestamp()`, ZIO's `Clock` in memory), never the
     caller's, so `claimRun` and `renewRun` take no instant. `renewRun` extends the
-    lease its token names, expired or not, unless someone took it over.
+    lease its token names, expired or not, unless someone took it over. `holder`
+    is informational: only the token is liveness, and a second claim under the
+    same name against an unexpired lease is `Busy` (tested), so two pods
+    configured with one default name do not both believe they hold the run.
+  - Orphans and zombies. Gate rows count, with checkpoints and attempt records,
+    when `bindRun` decides a run is orphaned and `adoptOrphan` decides it can be
+    adopted. Without that, a zombie still executing a run an operator deleted
+    could evaluate a gate after the delete, leave a `NotRequired` row, and a
+    restart under that `RunId` would bind `Fresh` and inherit it, skipping an
+    approval its own `when` would require: a fail-open. Now the restart is refused
+    (`BindingMissing`) until the run is deleted again, and the second delete
+    clears the row. `delete` does not refuse a run whose lease is held: that would
+    make recovery wait for an expiry, or forever if a zombie keeps renewing. It
+    clears the lease instead, so the zombie's next renewal is `Lost` and it
+    should stop; the window is until that renewal plus any node in flight, and
+    what it writes in that window is an orphan the second delete removes. Tested
+    in the contract, including a 1000-race check that after evaluate against
+    delete the run is `Orphaned` exactly when the gate row survived.
   - `CheckpointStore.none` answers `Pending` for a required gate, remembers
     nothing and decides nothing (`NoSuchGate`), so a run that suspends on it can
     never resume; every claim is granted. Pinned in `NoneStoreGateSpec`.
-  - Races, real Postgres, 5000 each (1000 where a lease must expire), one side
-    delayed 1 to 8 ms in two of three runs so both orders occur. Without a lock on
-    any gate or lease operation: decide against decide (2537 / 2463), decide
-    against claim, claim against claim over a free run and over an expired one,
-    evaluate against evaluate with different answers, renew against a takeover of
-    an expired lease (641 / 359) and the delete pairs (decide against delete 3970
-    / 1030, evaluate against delete 3741 / 1259, claim against delete 4019 / 981,
-    renew against delete 4242 / 758) showed 0 anomalies. Evaluate against decide
-    showed 699 (14%): `decideGate` returned `AlreadyDecided` for a gate that was
-    still `Pending`, because its `UPDATE` ran before the evaluation committed and
-    its `SELECT` after (1173 and 1750 of 5000 with less jitter). Both now take the
-    per-run lock, and with it all eleven measurements showed 0 anomalies, evaluate
-    against decide splitting 2485 / 2515. Removing either lock alone fails the
-    contract's evaluate-versus-decide test, 3 of 3 runs each. Rate bounds are the
-    usual: 0 in 5000 with both orders occurring is about 0.06% at 95%. Evaluate
-    against delete has no anomaly a final state can show (a gate row after a
-    delete is a valid orphan only if the evaluation came second, and the lock
-    orders them, not the validity), so its 0 is about the pre-existing row and
-    the checkpoint. `claimRun`, `renewRun` and `releaseRun` take no lock because
-    no pair showed an anomaly without one, the same standing as `rebindRun`'s lock
-    but the other way round: unproven either way, and a lock would cost a round
-    trip per heartbeat.
+  - Races, real Postgres, one side delayed 1 to 8 ms in two of three runs so both
+    orders occur. 5000 each except claim over an expired lease and renew against
+    a takeover, which are 1000 because a lease must expire in each. Without a
+    lock on any gate or lease operation, 0 anomalies in every pair but one.
+    Splits, first order named against second: decide / decide 2537 A-won, 2463
+    B-won; claim / claim over a free run 2533 / 2467, over an expired lease 521 /
+    479; evaluate / evaluate with different answers 2479 not-required-won, 2521
+    required-won; renew / takeover of an expired lease 641 renew-first, 359
+    claim-first; decide / delete 3970 decide-first, 1030 delete-first; evaluate /
+    delete 3741 evaluate-first, 1259 delete-first; claim / delete 4019
+    claim-first, 981 delete-first; renew / delete 4242 renew-first, 758
+    delete-first. Decide / claim are independent operations on different tables,
+    so no order is defined: all 5000 ended `Decided` and `Acquired`.
+  - The exception is evaluate / decide: 699 of 5000 (14%) with 1 to 8 ms of
+    jitter returned `AlreadyDecided` for a gate that was still `Pending`, because
+    `decideGate`'s `UPDATE` ran before the evaluation committed and its `SELECT`
+    after. With less jitter it was 1173 of 5000 (1 ms, 23%) and, with none, 1777,
+    1694 and 1750 of 5000 in three runs (34% to 36%); only the 1 ms and 1 to 8 ms
+    outputs were saved, the three unjittered counts are from the session. Both
+    methods now take the per-run lock, and with it all eleven measurements showed
+    0 anomalies, with splits decide / decide 2555 / 2445, decide / delete 2533 /
+    2467, claim / claim 2558 / 2442 and 506 / 494, evaluate / delete 2555 / 2445,
+    evaluate / evaluate 2472 / 2528, evaluate / decide 2485 / 2515, renew /
+    takeover 643 / 357, claim / delete 3915 / 1085, renew / delete 861
+    delete-first / 4139. Removing either lock alone fails the contract's
+    evaluate-versus-decide test, 3 of 3 runs each.
+  - What the zeros bound. 0 in 5000 with both orders occurring is about 0.06% at
+    95% (rule of three); 0 in 1000, the two lease-expiry pairs, is about 0.3%. A
+    bound holds for an anomaly that needs either order only as far as the smaller
+    order's own sample allows, which here is 1030 (decide / delete) at the least.
+    Evaluate / delete has no anomaly a final state can show: a gate row after a
+    delete is a valid orphan only if the evaluation came second, so its checks are
+    on the pre-existing row and the checkpoint. `claimRun`, `renewRun` and
+    `releaseRun` take no lock because no pair showed an anomaly without one: no
+    lock and no evidence either way, and a lock would cost a round trip per
+    heartbeat.
   - Not measured: a claim racing a gate-bearing `Interpreter.run` (there is no
     such run until step c), and the longest stall a holder survives (there is no
     heartbeat until step c).
@@ -1211,11 +1242,24 @@ Recorded at the code that would change, not just here.
     (0.94 to 1.16), `releaseRun` of a token that matches nothing 0.87,
     `evaluateGate` 2.93 (2.64 to 3.26), `decideGate` 3.79 (3.64 to 4.36),
     `gateState` 1.05.
-  - Verified by `GateContract` (30 tests, run against both stores), the 12-fiber
+  - Verified by `GateContract` (35 tests, run against both stores), the 12-fiber
     mix test extended to every gate and lease operation (fails with `deadlock
     detected` when `evaluateGate` and `decideGate` are made to take a second run's
-    lock), and `NoneStoreGateSpec` (3). The `Gate` case for `PositionDriftSpec` is
-    a step (c) dependency, with the fingerprint's `gate` line already pinned.
-  - Open for sign-off: `GraphError.AwaitingApproval` is a seventh case (approved);
-    a `resume` that finds the lease held needs a typed result, `RunBusy`, which is
-    another new case and is not yet decided.
+    lock), `NoneStoreGateSpec` (3) and `InMemoryLeaseSpec` (2, the expiry
+    boundary under `TestClock`). Broken 28 ways beyond the locks, 26 caught: per
+    store, evaluate overwriting on a second call, decide updating a decided row,
+    decide writing no audit row, a stale decide writing one, `delete` removing
+    the audit, keeping gate state and keeping the lease, claim never taking over
+    an expired lease and always taking over, renew ignoring the token, release
+    ignoring the token, the token resetting on `delete`, and two claims getting
+    one token; plus the expiry comparison. The two not caught: Postgres's `<`
+    for `<=`, which a real clock cannot reach (its in-memory twin is caught only
+    by `InMemoryLeaseSpec`, the contract passing), and a first version of the
+    Postgres token reset (`max(token) + 1` over every row), which kept increasing
+    whenever another run held a lease; the faithful version, a per-run counter,
+    is caught by two tests. The `Gate` case for `PositionDriftSpec` is a step (c)
+    dependency, with the fingerprint's `gate` line already pinned.
+  - Decided: `GraphError.AwaitingApproval` is the eighth case, `RunBusy(runId,
+    holder, expiresAt)` the ninth (a caller retries it later; raised only for
+    gate-bearing graphs) and `ApprovalDenied` the tenth (a caller stops on it). A
+    lease lost mid-run reuses `RunBusy`, reading the current holder back.
