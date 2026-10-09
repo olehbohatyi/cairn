@@ -421,15 +421,36 @@ final class PostgresStore private (ds: DataSource) extends CheckpointStore:
       tryClaim(3)
     }.flatMap(ZIO.fromEither(_))
 
+  /**
+   * One transaction: an `UPDATE` that matches only the lease the token names. When it matches
+   * nothing, the lease that exists now is read on the same connection, so a caller that lost the
+   * lease learns who has it, or that there is none; the reading is a point in time, taken after the
+   * update in `READ COMMITTED`, and says nothing about whether that holder still holds.
+   */
   def renewRun(runId: RunId, token: Long, lease: Duration): IO[StoreError, Renewal] =
-    io { conn =>
-      Using.resource(conn.prepareStatement(RenewLease)) { ps =>
+    transaction { conn =>
+      val renewed = Using.resource(conn.prepareStatement(RenewLease)) { ps =>
         ps.setLong(1, lease.toMillis)
         ps.setString(2, runId.value)
         ps.setLong(3, token)
-        if ps.executeUpdate() == 1 then Renewal.Renewed else Renewal.Lost
+        ps.executeUpdate()
       }
-    }()
+      if renewed == 1 then Renewal.Renewed
+      else
+        Renewal.Lost(Using.resource(conn.prepareStatement(SelectLease)) { ps =>
+          ps.setString(1, runId.value)
+          Using.resource(ps.executeQuery()) { rs =>
+            if rs.next() then
+              Some(
+                LeaseHolder(
+                  rs.getString("holder"),
+                  rs.getObject("expires_at", classOf[OffsetDateTime]).toInstant
+                )
+              )
+            else None
+          }
+        })
+    }
 
   def releaseRun(runId: RunId, token: Long): IO[StoreError, Unit] =
     io { conn =>

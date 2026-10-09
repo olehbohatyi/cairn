@@ -51,6 +51,14 @@ enum GraphError[+E]:
    */
   case ApprovalDenied(nodeId: NodeId, decidedBy: String, reason: Option[String])
 
+  /**
+   * Another process holds the run's lease: a resume that found it held, or a run that lost it to a
+   * takeover while it executed. Added after `ApprovalDenied`. A caller retries later, unlike a
+   * denial: the same decision sent again is idempotent. Raised only for graphs that have a gate.
+   * `holder` is informational, a name and not an identity; only the lease token is liveness.
+   */
+  case RunBusy(runId: RunId, holder: String, expiresAt: java.time.Instant)
+
 /**
  * `micros` is a millionth of one unit of `currency` - a micro-dollar for `"USD"`, a micro-euro for
  * `"EUR"`. Not cents: cents could not represent a real per-token model price exactly (CLAUDE.md,

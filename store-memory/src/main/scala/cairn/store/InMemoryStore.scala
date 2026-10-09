@@ -212,7 +212,8 @@ final class InMemoryStore(state: Ref[InMemoryStore.State]) extends CheckpointSto
               Renewal.Renewed,
               s.copy(leases = s.leases.updated(runId, held.copy(expiresAt = now.plus(lease))))
             )
-          case _ => (Renewal.Lost, s)
+          case other =>
+            (Renewal.Lost(other.map(h => LeaseHolder(h.holder, h.expiresAt))), s)
       }
     }
 

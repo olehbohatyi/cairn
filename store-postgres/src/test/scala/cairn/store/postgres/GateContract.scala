@@ -469,7 +469,9 @@ object GateContract:
             stillHeld <- store.claimRun(run, "pod-c", 10.seconds)
           yield assertTrue(
             second.isInstanceOf[Claim.Acquired],
-            renewed == Renewal.Lost,
+            // the stale holder is told who has the lease now
+            renewed.isInstanceOf[Renewal.Lost],
+            holderOf(renewed) == Some("pod-b"),
             stillHeld.isInstanceOf[Claim.Busy]
           )
         }
@@ -497,8 +499,49 @@ object GateContract:
             renewed <- store.renewRun(run, tokenOf(first), 10.seconds)
           yield assertTrue(
             tokenOf(second) > tokenOf(first),
-            renewed == Renewal.Lost
+            // the second lease exists, so the first token is told it belongs to pod-b
+            renewed.isInstanceOf[Renewal.Lost],
+            holderOf(renewed) == Some("pod-b")
           )
+        }
+      },
+      test("a lease deleted with its run: the old token is Lost with no holder to name") {
+        val run = RunId("l-lost-deleted")
+        withStore { store =>
+          for
+            claim <- store.claimRun(run, "pod-a", 10.seconds)
+            _ <- store.delete(run)
+            renewed <- store.renewRun(run, tokenOf(claim), 10.seconds)
+          yield assertTrue(renewed == Renewal.Lost(None))
+        }
+      },
+      test("a released lease: the old token is Lost with no holder to name") {
+        val run = RunId("l-lost-released")
+        withStore { store =>
+          for
+            claim <- store.claimRun(run, "pod-a", 10.seconds)
+            _ <- store.releaseRun(run, tokenOf(claim))
+            renewed <- store.renewRun(run, tokenOf(claim), 10.seconds)
+          yield assertTrue(renewed == Renewal.Lost(None))
+        }
+      },
+      test("a lease taken over: the old token is Lost and names the new holder and its expiry") {
+        val run = RunId("l-lost-takeover")
+        withStore { store =>
+          for
+            first <- store.claimRun(run, "pod-a", Lease)
+            _ <- ZIO.sleep(PastLease)
+            second <- store.claimRun(run, "pod-b", 10.seconds)
+            busy <- store.claimRun(run, "pod-c", 10.seconds)
+            renewed <- store.renewRun(run, tokenOf(first), 10.seconds)
+          yield (renewed, busy) match
+            case (Renewal.Lost(Some(now)), Claim.Busy(_, expiresAt)) =>
+              assertTrue(
+                second.isInstanceOf[Claim.Acquired],
+                now.holder == "pod-b",
+                now.expiresAt == expiresAt
+              )
+            case other => assertNever(s"expected Lost(Some) and Busy, got $other")
         }
       },
       test("tokens increase across runs") {
@@ -548,7 +591,7 @@ object GateContract:
                   .zipPar(store.claimRun(run, "new", 10.seconds))
               yield raced match
                 case (Renewal.Renewed, Claim.Busy(_, _)) => true
-                case (Renewal.Lost, Claim.Acquired(_)) => true
+                case (Renewal.Lost(Some(_)), Claim.Acquired(_)) => true
                 case _ => false
             }
             .map(all => assertTrue(all.forall(identity)))
@@ -564,7 +607,7 @@ object GateContract:
                 _ <- store.renewRun(run, tokenOf(claim), 10.seconds).zipPar(store.delete(run))
                 again <- store.renewRun(run, tokenOf(claim), 10.seconds)
                 free <- store.claimRun(run, "next", 10.seconds)
-              yield again == Renewal.Lost && free.isInstanceOf[Claim.Acquired]
+              yield again == Renewal.Lost(None) && free.isInstanceOf[Claim.Acquired]
             }
             .map(all => assertTrue(all.forall(identity)))
         }
@@ -580,7 +623,7 @@ object GateContract:
                 probe <- store.claimRun(run, "probe", 10.seconds)
               yield (alive, probe) match
                 case (Renewal.Renewed, Claim.Busy(_, _)) => true
-                case (Renewal.Lost, Claim.Acquired(_)) => true
+                case (Renewal.Lost(None), Claim.Acquired(_)) => true
                 case _ => false
             }
             .map(all => assertTrue(all.forall(identity)))
@@ -588,6 +631,10 @@ object GateContract:
       }
     ) @@ TestAspect.withLiveClock
   )
+
+  private def holderOf(renewal: Renewal): Option[String] = renewal match
+    case Renewal.Lost(Some(h)) => Some(h.holder)
+    case _ => None
 
   private def tokenOf(claim: Claim): Long = claim match
     case Claim.Acquired(t) => t

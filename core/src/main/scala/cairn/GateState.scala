@@ -63,8 +63,16 @@ enum Claim:
   /** Someone else holds an unexpired lease. */
   case Busy(holder: String, expiresAt: Instant)
 
+/** Who holds a run's lease and until when, as the store last saw it. */
+final case class LeaseHolder(holder: String, expiresAt: Instant)
+
 enum Renewal:
   case Renewed
 
-  /** The token no longer names the lease: it was taken over, released, or deleted with the run. */
-  case Lost
+  /**
+   * The token no longer names the lease. `current` is the lease that exists now, read in the same
+   * transaction as the failed renewal: `Some` when someone else took it over (the caller is told
+   * who), `None` when there is none, because it was released or deleted with the run. A holder it
+   * names is a point-in-time reading, not a guarantee that it still holds.
+   */
+  case Lost(current: Option[LeaseHolder])

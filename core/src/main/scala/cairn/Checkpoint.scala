@@ -139,6 +139,14 @@ enum StoreError:
       structure: Fingerprint.Comparison
   )
 
+  /**
+   * A run's lease was lost, or could not be confirmed, with no other holder to name: its row is
+   * gone (the run was deleted, or released) or the holder could not renew in time. Raised by a run
+   * that stops itself rather than overlap whoever resumes next. When another holder is known the
+   * failure is `GraphError.RunBusy` instead.
+   */
+  case LeaseLost(runId: RunId)
+
   /** A one-line rendering for an operator. The structure is spelled out, `Same` included. */
   def describe: String = this match
     case StoreError.GraphMismatch(runId, comparison) =>
@@ -149,6 +157,8 @@ enum StoreError:
         s"${StoreError.renderVersion(supplied)}; ${StoreError.renderStructure(structure)}"
     case StoreError.BindingMissing(runId) =>
       s"run ${runId.value} has checkpoints but no binding to a graph"
+    case StoreError.LeaseLost(runId) =>
+      s"run ${runId.value}: its lease was lost or could not be confirmed, and no other holder is known"
     case other => other.toString
 
 object StoreError:
