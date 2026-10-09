@@ -14,7 +14,8 @@ final case class PostgresConfig(
     jdbcUrl: String,
     user: String,
     password: String,
-    maxPoolSize: Int = 10
+    maxPoolSize: Int = 10,
+    leasePoolSize: Int = 4
 )
 
 /**
@@ -39,7 +40,7 @@ final case class PostgresConfig(
  * Failures never carry a `Throwable` (invariant #3): SQL errors are logged with their cause at the
  * boundary and surface as a structured [[StoreError]].
  */
-final class PostgresStore private (ds: DataSource) extends CheckpointStore:
+final class PostgresStore private (ds: DataSource, leaseDs: DataSource) extends CheckpointStore:
   import PostgresStore.*
 
   def get(runId: RunId, nodeId: NodeId, attempt: Attempt): IO[StoreError, Option[Checkpoint]] =
@@ -389,7 +390,7 @@ final class PostgresStore private (ds: DataSource) extends CheckpointStore:
    * across runs and survives `delete`.
    */
   def claimRun(runId: RunId, holder: String, lease: Duration): IO[StoreError, Claim] =
-    transaction { conn =>
+    transactionOn(leaseDs) { conn =>
       def tryClaim(retries: Int): Either[StoreError, Claim] =
         val token = Using.resource(conn.prepareStatement(ClaimLease)) { ps =>
           ps.setString(1, runId.value)
@@ -428,7 +429,7 @@ final class PostgresStore private (ds: DataSource) extends CheckpointStore:
    * update in `READ COMMITTED`, and says nothing about whether that holder still holds.
    */
   def renewRun(runId: RunId, token: Long, lease: Duration): IO[StoreError, Renewal] =
-    transaction { conn =>
+    transactionOn(leaseDs) { conn =>
       val renewed = Using.resource(conn.prepareStatement(RenewLease)) { ps =>
         ps.setLong(1, lease.toMillis)
         ps.setString(2, runId.value)
@@ -453,7 +454,7 @@ final class PostgresStore private (ds: DataSource) extends CheckpointStore:
     }
 
   def releaseRun(runId: RunId, token: Long): IO[StoreError, Unit] =
-    io { conn =>
+    ioOn(leaseDs) { conn =>
       Using.resource(conn.prepareStatement(ReleaseLease)) { ps =>
         ps.setString(1, runId.value)
         ps.setLong(2, token)
@@ -520,15 +521,22 @@ final class PostgresStore private (ds: DataSource) extends CheckpointStore:
   private def io[A](f: Connection => A)(
       recover: PartialFunction[Throwable, StoreError] = PartialFunction.empty
   ): IO[StoreError, A] =
-    typed(ZIO.attemptBlocking(Using.resource(ds.getConnection)(f)))(recover)
+    ioOn(ds)(f)(recover)
+
+  private def ioOn[A](source: DataSource)(f: Connection => A)(
+      recover: PartialFunction[Throwable, StoreError] = PartialFunction.empty
+  ): IO[StoreError, A] =
+    typed(ZIO.attemptBlocking(Using.resource(source.getConnection)(f)))(recover)
 
   /**
    * Like [[io]], but `f` runs in one transaction: committed if it returns, rolled back if it fails
    * or is interrupted. Nothing is rethrown by hand - the failure stays in the ZIO error channel.
    */
-  private def transaction[A](f: Connection => A): IO[StoreError, A] =
+  private def transaction[A](f: Connection => A): IO[StoreError, A] = transactionOn(ds)(f)
+
+  private def transactionOn[A](source: DataSource)(f: Connection => A): IO[StoreError, A] =
     typed(
-      ZIO.acquireReleaseWith(ZIO.attemptBlocking(ds.getConnection))(conn =>
+      ZIO.acquireReleaseWith(ZIO.attemptBlocking(source.getConnection))(conn =>
         ZIO.attemptBlocking(conn.close()).ignore
       ) { conn =>
         ZIO
@@ -615,14 +623,33 @@ object PostgresStore:
 
   /** A pooled store; the pool is closed when the layer's scope ends. Runs the migration first. */
   def layer(config: PostgresConfig): ZLayer[Any, StoreError, CheckpointStore] =
-    ZLayer.scoped(pool(config).flatMap(make))
+    ZLayer.scoped(
+      if config.leasePoolSize < 1 then
+        ZIO.fail(StoreError.Backend("leasePoolSize must be at least 1"))
+      else
+        for
+          main <- pool(config, config.maxPoolSize)
+          // Lease operations get their own connections: a heartbeat that queued behind node
+          // commits on a busy pool would be read as a lost lease and stop a healthy run. Size it
+          // to the number of gate-bearing runs a process executes at once; a renewal that cannot
+          // get a connection within the fence is an `Unconfirmed` stop.
+          lease <- pool(config, config.leasePoolSize)
+          store <- make(main, lease)
+        yield store
+    )
 
-  /** Over a caller-owned `DataSource`, which the caller closes. Runs the migration first. */
-  def make(ds: DataSource): IO[StoreError, CheckpointStore] =
-    val store = new PostgresStore(ds)
+  /**
+   * Over a caller-owned `DataSource`, which the caller closes, used for lease operations too. Runs
+   * the migration first.
+   */
+  def make(ds: DataSource): IO[StoreError, CheckpointStore] = make(ds, ds)
+
+  /** Over two caller-owned `DataSource`s: one for everything, one for lease operations only. */
+  def make(ds: DataSource, leaseDs: DataSource): IO[StoreError, CheckpointStore] =
+    val store = new PostgresStore(ds, leaseDs)
     store.migrate.as(store)
 
-  private def pool(config: PostgresConfig): ZIO[Scope, StoreError, HikariDataSource] =
+  private def pool(config: PostgresConfig, size: Int): ZIO[Scope, StoreError, HikariDataSource] =
     ZIO.acquireRelease(
       ZIO
         .attemptBlocking {
@@ -630,7 +657,7 @@ object PostgresStore:
           hc.setJdbcUrl(config.jdbcUrl)
           hc.setUsername(config.user)
           hc.setPassword(config.password)
-          hc.setMaximumPoolSize(config.maxPoolSize)
+          hc.setMaximumPoolSize(size)
           new HikariDataSource(hc)
         }
         .mapError(t => StoreError.Backend(s"could not open connection pool: ${t.getMessage}"))

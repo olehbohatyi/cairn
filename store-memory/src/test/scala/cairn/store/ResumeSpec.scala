@@ -148,6 +148,38 @@ object ResumeSpec extends ZIOSpecDefault:
         post == 0
       )
     },
+    test("a resume that finds the lease held records the decision and says so as a value") {
+      for
+        store <- InMemoryStore.make
+        before <- Ref.make(0)
+        after <- Ref.make(0)
+        g = graph(before, after)
+        gate <- firstGate(store, g)
+        // another process, still running the first resume, holds the lease
+        taken <- store.claimRun(runId, "first-resume", 60.seconds)
+        busy <- resume(store, g, gate, Decision.Grant)
+        state <- store.gateState(runId, gate.key, gate.attempt)
+        ranMeanwhile <- after.get
+        _ <- store.releaseRun(
+          runId,
+          taken match
+            case Claim.Acquired(t) => t
+            case _ => -1L
+        )
+        retried <- resume(store, g, gate, Decision.Grant)
+      yield assertTrue(
+        busy == Resumed.DecidedButBusy(
+          "first-resume",
+          busy match
+            case Resumed.DecidedButBusy(_, at) => at
+            case _ => java.time.Instant.EPOCH
+        ),
+        state.map(_.status) == Some(GateStatus.Granted),
+        ranMeanwhile == 0,
+        // the retry of the same call proceeds: the decision stands
+        retried == Resumed.Ran(Right(3))
+      )
+    },
     test("after the grant the run can hold again at the next gate") {
       for
         store <- InMemoryStore.make

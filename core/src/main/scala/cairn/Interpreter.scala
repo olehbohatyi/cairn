@@ -91,11 +91,26 @@ object Interpreter:
       .decide(runId, gate, decision, decidedBy, reason)
       .mapError(GraphError.StoreFailed(node.id, _))
       .flatMap {
-        case DecideResult.Decided =>
-          runOrSuspend(node, input, runId).map(Resumed.Ran(_))
+        case DecideResult.Decided => ranOrBusy(node, input, runId)
         case DecideResult.AlreadyDecided(current) if sameDecision(current.status) =>
-          runOrSuspend(node, input, runId).map(Resumed.Ran(_))
+          ranOrBusy(node, input, runId)
         case other => ZIO.succeed(Resumed.NotApplied(other))
+      }
+
+  /**
+   * The run after a decision. If another process holds the run's lease, the decision is recorded
+   * and the caller is told so as a value, not as a failure: a failure here reads like a refusal,
+   * and a handler that retries a refusal with the opposite decision would be wrong.
+   */
+  private def ranOrBusy[R, E, I, O](
+      node: Node[R, E, I, O],
+      input: I,
+      runId: RunId
+  ): ZIO[R & CheckpointStore, GraphError[E], Resumed[O]] =
+    runOrSuspend(node, input, runId)
+      .map(Resumed.Ran(_))
+      .catchSome { case GraphError.RunBusy(_, holder, expiresAt) =>
+        ZIO.succeed(Resumed.DecidedButBusy(holder, expiresAt))
       }
 
   private[cairn] def runOutcome[R, E, I, O](
@@ -103,7 +118,8 @@ object Interpreter:
       input: I,
       runId: RunId
   ): ZIO[R & CheckpointStore, GraphError[E], Outcome[O]] =
-    bind(node, runId) *> run(node, input, runId, Attempt.first, Path.root)
+    bind(node, runId) *>
+      RunLeasing.guard(node, runId)(run(node, input, runId, Attempt.first, Path.root))
 
   /**
    * Binds the run to the graph before any node runs, so a graph that is not the run's own is

@@ -1,0 +1,70 @@
+package cairn
+
+import zio.*
+
+/**
+ * How a run that has a gate holds its lease. A run is leased only if its graph has a `Gate`, so a
+ * second process resuming it does not execute and bill the same uncommitted nodes at once.
+ *
+ * The holder renews every `renewEvery`. A renewal is stamped with the holder's monotonic clock when
+ * it is *sent*, and the store's expiry is at least that stamp plus `lease`, so the stamp of the
+ * last confirmed renewal is a conservative local deadline. The holder stops itself `margin` before
+ * that deadline whether or not a renewal has come back, which is the guarantee: a renewal that
+ * hangs, or a partition that returns no error at all, cannot keep a run going past its lease.
+ *
+ * Assumes the holder's monotonic clock and the store's clock tick at the same rate. On Linux
+ * `nanoTime` may not count a host suspend, so after one the holder cannot see the gap, and only its
+ * next renewal reveals the loss. `holder` is informational, a name and not an identity; only the
+ * lease token is liveness.
+ */
+final case class RunLease private (
+    lease: Duration,
+    renewEvery: Duration,
+    margin: Duration,
+    releaseTimeout: Duration,
+    holder: String
+)
+
+object RunLease:
+
+  /**
+   * Defaults: a lease of 30 s renewed every third of it, stopping a sixth before the deadline, with
+   * release bounded by the renewal interval. Rejects a non-positive lease, a blank holder, a
+   * renewal interval at or above half the lease, a non-positive margin, and a margin that leaves no
+   * room for two renewal rounds (`2 * renewEvery` must be less than `lease - margin`).
+   */
+  def of(
+      lease: Duration = 30.seconds,
+      holder: String = defaultHolder,
+      renewEvery: Option[Duration] = None,
+      margin: Option[Duration] = None,
+      releaseTimeout: Option[Duration] = None
+  ): Either[String, RunLease] =
+    val every = renewEvery.getOrElse(lease.dividedBy(3))
+    val back = margin.getOrElse(lease.dividedBy(6))
+    val release = releaseTimeout.getOrElse(every)
+    if lease.isZero || lease.isNegative then Left("a lease must be positive")
+    else if holder.isBlank then Left("a lease holder must not be blank")
+    else if every.isZero || every.isNegative then Left("the renewal interval must be positive")
+    else if every.multipliedBy(2).compareTo(lease) >= 0 then
+      Left("the renewal interval must be less than half the lease")
+    else if back.isZero || back.isNegative then Left("the margin must be positive")
+    else if every.multipliedBy(2).compareTo(lease.minus(back)) >= 0 then
+      Left("the margin leaves no room for two renewal rounds before the deadline")
+    else if release.isZero || release.isNegative then Left("the release timeout must be positive")
+    else Right(new RunLease(lease, every, back, release, holder))
+
+  /** A name for this process, random per start. Informational. */
+  lazy val defaultHolder: String = s"cairn-${java.util.UUID.randomUUID()}"
+
+  /** The default configuration; `of` with no arguments cannot fail. */
+  lazy val default: RunLease =
+    new RunLease(30.seconds, 10.seconds, 5.seconds, 10.seconds, defaultHolder)
+
+  /** Read-only configuration, set only through [[within]]; the same shape as `Budget.ref`. */
+  private[cairn] val ref: FiberRef[RunLease] =
+    Unsafe.unsafely(FiberRef.unsafe.make(default))
+
+  /** Run `run` with `config` as the lease every gate-bearing `Interpreter.run` inside takes. */
+  def within[R, E, A](config: RunLease)(run: ZIO[R, E, A]): ZIO[R, E, A] =
+    ref.locally(config)(run)

@@ -1,0 +1,148 @@
+package cairn
+
+import zio.*
+
+/**
+ * The lease around a run that has a gate: claim after bind, heartbeat while it runs, stop the
+ * heartbeat and then release when it ends, however it ends. See [[RunLease]] for the guarantee.
+ *
+ * Order matters and is tested: bind first, so a refused graph never takes a lease; claim; run; stop
+ * the heartbeat first, so a late renewal cannot report a lost lease on a finished run; then
+ * release, with its own timeout and its failure ignored, since expiry covers a lost release.
+ */
+private[cairn] object RunLeasing:
+
+  /** Whether the graph has a `Gate`, from `Path.walk` and not from any stored text. */
+  def hasGate(graph: Node[?, ?, ?, ?]): Boolean =
+    Path.walk(graph).exists(_.node.isInstanceOf[Node.Gate[?, ?, ?, ?]])
+
+  def guard[R, E, A](graph: Node[?, ?, ?, ?], runId: RunId)(
+      body: ZIO[R & CheckpointStore, GraphError[E], A]
+  ): ZIO[R & CheckpointStore, GraphError[E], A] =
+    if !hasGate(graph) then body
+    else
+      for
+        config <- RunLease.ref.get
+        store <- ZIO.service[CheckpointStore]
+        // stamped before the claim is sent: the lease is at least this old when it starts
+        sentAt <- Clock.nanoTime
+        claim <- store
+          .claimRun(runId, config.holder, config.lease)
+          .mapError(GraphError.StoreFailed(graph.id, _))
+        result <- claim match
+          case Claim.Busy(holder, expiresAt) =>
+            ZIO.fail(GraphError.RunBusy(runId, holder, expiresAt))
+          case Claim.Acquired(token) =>
+            ZIO.acquireReleaseWith(
+              Heartbeat.start(store, runId, token, config, graph.id, sentAt)
+            )(beat => beat.stop *> release(store, runId, token, config))(beat =>
+              body.raceFirst(beat.failed)
+            )
+      yield result
+
+  /**
+   * Release, waiting no longer than `releaseTimeout` and ignoring its failure: expiry covers a
+   * release that never lands. This runs in the uninterruptible release phase of the run's
+   * `acquireRelease`, where `ZIO#timeout` would wait out its own sleep, so the wait is two daemons
+   * racing to complete a promise, the timer made interruptible so that it can be cut short.
+   */
+  private def release(
+      store: CheckpointStore,
+      runId: RunId,
+      token: Long,
+      config: RunLease
+  ): UIO[Unit] =
+    for
+      done <- Promise.make[Nothing, Unit]
+      _ <- store.releaseRun(runId, token).ignore.ensuring(done.succeed(())).forkDaemon
+      timer <- ZIO
+        .interruptible(ZIO.sleep(config.releaseTimeout) *> done.succeed(()))
+        .forkDaemon
+      _ <- done.await
+      _ <- timer.interruptFork
+    yield ()
+
+  /** A running heartbeat: how it ends the run, and how to stop it. */
+  final private class Heartbeat(val failed: IO[GraphError[Nothing], Nothing], val stop: UIO[Unit])
+
+  private object Heartbeat:
+
+    def start(
+        store: CheckpointStore,
+        runId: RunId,
+        token: Long,
+        config: RunLease,
+        rootId: NodeId,
+        claimedSentAt: Long
+    ): UIO[Heartbeat] =
+      for
+        signal <- Promise.make[Nothing, GraphError[Nothing]]
+        confirmed <- Ref.make(claimedSentAt)
+        inFlight <- Ref.make(false)
+        outstanding <- Ref.make(Option.empty[Fiber[StoreError, Renewal]])
+        failures <- Ref.make(0)
+        fire = (error: GraphError[Nothing]) => signal.succeed(error).unit
+
+        confirmAt = (sent: Long) => confirmed.update(last => math.max(last, sent))
+
+        attempt = inFlight.getAndSet(true).flatMap { busy =>
+          // one renewal in flight: an abandoned call holds its connection until it returns, so a
+          // new one is not sent on top of it
+          if busy then ZIO.unit
+          else
+            for
+              sent <- Clock.nanoTime
+              fiber <- store
+                .renewRun(runId, token, config.lease)
+                .ensuring(inFlight.set(false))
+                .forkDaemon
+              _ <- outstanding.set(Some(fiber))
+              outcome <- fiber.join.either.timeout(config.renewEvery)
+              _ <- outcome match
+                // no answer in time: the fence decides, not a count
+                case None => ZIO.unit
+                case Some(Right(Renewal.Renewed)) => confirmAt(sent) *> failures.set(0)
+                case Some(Right(Renewal.Lost(Some(holder)))) =>
+                  fire(GraphError.RunBusy(runId, holder.holder, holder.expiresAt))
+                case Some(Right(Renewal.Lost(None))) =>
+                  fire(
+                    GraphError
+                      .StoreFailed(rootId, StoreError.LeaseLost(runId, LeaseLossReason.Gone))
+                  )
+                case Some(Left(error)) =>
+                  failures.updateAndGet(_ + 1).flatMap { n =>
+                    if n >= 2 then fire(GraphError.StoreFailed(rootId, error)) else ZIO.unit
+                  }
+            yield ()
+        }
+
+        // a tick every `renewEvery`, however long an attempt takes (an attempt is bounded by
+        // `renewEvery` too), so a slow renewal does not stretch the cadence
+        beat = ZIO.sleep(config.renewEvery) *>
+          (attempt <&> ZIO.sleep(config.renewEvery)).forever
+
+        deadline = config.lease.minus(config.margin).toNanos
+        fence = (for
+          last <- confirmed.get
+          now <- Clock.nanoTime
+          remaining = last + deadline - now
+          _ <-
+            if remaining <= 0 then
+              fire(
+                GraphError.StoreFailed(
+                  rootId,
+                  StoreError.LeaseLost(runId, LeaseLossReason.Unconfirmed)
+                )
+              ) *> ZIO.never
+            else ZIO.sleep(Duration.fromNanos(remaining))
+        yield ()).forever
+
+        // `start` runs as the uninterruptible acquire of the run's `acquireRelease`, and a fork
+        // inherits that, so the loops are made interruptible explicitly or `stop` could not end them
+        beatFiber <- ZIO.interruptible(beat).forkDaemon
+        fenceFiber <- ZIO.interruptible(fence).forkDaemon
+      yield new Heartbeat(
+        signal.await.flatMap(ZIO.fail(_)),
+        beatFiber.interrupt *> fenceFiber.interrupt *>
+          outstanding.get.flatMap(_.fold(ZIO.unit)(_.interruptFork.unit))
+      )
