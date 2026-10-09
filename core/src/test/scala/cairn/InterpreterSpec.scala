@@ -62,11 +62,33 @@ object InterpreterSpec extends ZIOSpecDefault:
       for result <- Interpreter.run(fanOut, 5, runId).provideEnvironment(noStore)
       yield assertTrue(result == 56) // (5 + 1) + (5 * 10)
     },
-    test("an uninterpreted node dies rather than being silently skipped") {
+    test(
+      "a gate that is required, against a store that remembers nothing, holds and cannot resume"
+    ) {
       val inner = effect[Nothing]("inner")(i => ZIO.succeed(i))
       val gate = Node.Gate[Any, Nothing, Int, Int](NodeId("gate"), inner, _ => true)
 
-      for exit <- Interpreter.run(gate, 1, runId).provideEnvironment(noStore).exit
-      yield assertTrue(exit.isFailure && exit.causeOption.exists(_.isDie))
+      for
+        first <- Interpreter.run(gate, 1, runId).provideEnvironment(noStore).either
+        again <- Interpreter.runOrSuspend(gate, 1, runId).provideEnvironment(noStore)
+        decided <- CheckpointStore.none.decideGate(
+          runId,
+          NodeId("gate"),
+          Attempt.first,
+          Decision.Grant,
+          "ana",
+          None,
+          java.time.Instant.EPOCH
+        )
+      yield assertTrue(
+        // held, never silently passed: the gate's answer is the same every time and no decision
+        // can be recorded, so the run never gets past it
+        first.left.exists {
+          case GraphError.AwaitingApproval(_) => true
+          case _ => false
+        },
+        again.isLeft,
+        decided == Decide.NoSuchGate
+      )
     }
   )

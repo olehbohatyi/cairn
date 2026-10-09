@@ -12,8 +12,8 @@ import zio.schema.Schema
  * *over* this one (CLAUDE.md, "What wraps the graph at run time"). Running without persistence is
  * `CheckpointStore.none`, not a second implementation.
  *
- * `Gate` is not wired yet (Week 5). Reaching it is a defect, not a silent no-op - see
- * `notYetInterpreted`.
+ * A `Gate` holds the run when its evaluation is `Pending`: [[runOrSuspend]] returns that as a
+ * success, and [[run]], which has no value to return, as `GraphError.AwaitingApproval`.
  */
 object Interpreter:
 
@@ -40,11 +40,29 @@ object Interpreter:
       input: I,
       runId: RunId
   ): ZIO[R & CheckpointStore, GraphError[E], O] =
-    runOutcome(node, input, runId).flatMap {
-      case Outcome.Done(value) => ZIO.succeed(value)
-      // Unreachable until `Gate` is interpreted: only the test seam produces a `Held`.
+    runOrSuspend(node, input, runId).flatMap {
+      case Right(value) => ZIO.succeed(value)
+      case Left(suspended) => ZIO.fail(GraphError.AwaitingApproval(suspended))
+    }
+
+  /**
+   * Like [[run]], but a run held at a gate is a success: `Left(Suspended)` names the gates, and
+   * running again under the same `RunId` after they are decided carries on from the checkpoints.
+   */
+  def runOrSuspend[R, E, I, O](
+      node: Node[R, E, I, O],
+      input: I,
+      runId: RunId
+  ): ZIO[R & CheckpointStore, GraphError[E], Either[Suspended, O]] =
+    runOutcome(node, input, runId).map {
+      case Outcome.Done(value) => Right(value)
       case Outcome.Held(at) =>
-        notYetInterpreted(node.id, s"Week 5: held at ${at.map(_.key).mkString(", ")}")
+        Left(
+          Suspended(
+            runId,
+            at.map(g => PendingGate(NodeId(g.key), g.segments.toList, g.attempt, g.since))
+          )
+        )
     }
 
   private[cairn] def runOutcome[R, E, I, O](
@@ -53,15 +71,6 @@ object Interpreter:
       runId: RunId
   ): ZIO[R & CheckpointStore, GraphError[E], Outcome[O]] =
     bind(node, runId) *> run(node, input, runId, Attempt.first, Path.root)
-
-  /**
-   * Test seam, removed when `Gate` can produce a `Held` itself: an `Effect` for which the predicate
-   * holds at its attempt, once its value is committed or replayed, reports `Held` instead of
-   * `Done`. Like `Budget.ref` it is read-only configuration set through `locally`, and the default
-   * holds nothing.
-   */
-  private[cairn] val holdAfter: FiberRef[(NodeId, Attempt) => Boolean] =
-    Unsafe.unsafely(FiberRef.unsafe.make((_: NodeId, _: Attempt) => false))
 
   /**
    * Binds the run to the graph before any node runs, so a graph that is not the run's own is
@@ -111,15 +120,7 @@ object Interpreter:
   ): ZIO[R & CheckpointStore, GraphError[E], Outcome[O]] =
     node match
       case n: Node.Effect[R, E, I, O] =>
-        effect(n, input, runId, attempt, path).flatMap(value =>
-          holdAfter.get.flatMap(held =>
-            if held(n.id, attempt) then
-              Clock.instant.map(now =>
-                Outcome.Held(NonEmptyChunk(HeldGate(path.qualify(n.id).value, attempt, now)))
-              )
-            else ZIO.succeed(Outcome.Done(value))
-          )
-        )
+        effect(n, input, runId, attempt, path).map(Outcome.Done(_))
 
       case n: Node.Seq[R, E, I, ?, O] =>
         runSeq(n, input, runId, attempt, path)
@@ -134,7 +135,56 @@ object Interpreter:
         verify(n, input, runId, attempt, path)
 
       case n: Node.Gate[R, E, I, O] =>
-        notYetInterpreted(n.id, "Week 5")
+        gate(n, input, runId, attempt, path)
+
+  /**
+   * The inner node runs under the gate's own id, like `Loop` and `Verify`; once it is `Done`, the
+   * gate's evaluation is read from the store, or made there if this is its first. The evaluation is
+   * authoritative: `when` is only called when no evaluation is stored, so an edit to it between a
+   * suspend and a resume changes nothing for a gate already evaluated, and it is never called on a
+   * replay. `Pending` holds, `Denied` fails, and `NotRequired` and `Granted` pass the output on. A
+   * hold reports what this run read back from the store, not what `pendingGates` lists.
+   */
+  private def gate[R, E, I, O](
+      n: Node.Gate[R, E, I, O],
+      input: I,
+      runId: RunId,
+      attempt: Attempt,
+      path: Path
+  ): ZIO[R & CheckpointStore, GraphError[E], Outcome[O]] =
+    run(n.inner, input, runId, attempt, path.underOwner(n.id)).flatMap {
+      case Outcome.Held(at) => ZIO.succeed(Outcome.Held(at))
+      case Outcome.Done(output) =>
+        val key = path.qualify(n.id)
+        ZIO.serviceWithZIO[CheckpointStore] { store =>
+          for
+            stored <- store.gateState(runId, key, attempt).mapError(GraphError.StoreFailed(n.id, _))
+            state <- stored match
+              case Some(existing) => ZIO.succeed(existing)
+              case None =>
+                Clock.instant.flatMap(now =>
+                  store
+                    .evaluateGate(runId, key, attempt, n.when(output), now)
+                    .mapError(GraphError.StoreFailed(n.id, _))
+                )
+            outcome <- state.status match
+              case GateStatus.NotRequired | GateStatus.Granted =>
+                ZIO.succeed(Outcome.Done(output))
+              case GateStatus.Pending =>
+                ZIO.succeed(
+                  Outcome.Held(
+                    NonEmptyChunk(
+                      HeldGate(key.value, path.segments :+ n.id.value, attempt, state.evaluatedAt)
+                    )
+                  )
+                )
+              case GateStatus.Denied =>
+                ZIO.fail(
+                  GraphError.ApprovalDenied(n.id, state.decidedBy.getOrElse(""), state.reason)
+                )
+          yield outcome
+        }
+    }
 
   /**
    * OPEN (question 5): `foreachPar` is fail-fast — undecided, see CLAUDE.md. Unchanged by this
@@ -448,11 +498,4 @@ object Interpreter:
       runId,
       attempt,
       n.accept(output).mapError(GraphError.NodeFailed(n.id, _))
-    )
-
-  private def notYetInterpreted[E](id: NodeId, when: String): IO[GraphError[E], Nothing] =
-    ZIO.die(
-      new NotImplementedError(
-        s"${id.value} has no interpreter yet - see CLAUDE.md roadmap " + when
-      )
     )

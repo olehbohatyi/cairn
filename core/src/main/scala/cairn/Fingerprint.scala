@@ -49,8 +49,7 @@ object Fingerprint:
 
   def of(graph: Node[?, ?, ?, ?]): Fingerprint =
     val lines = Path.walk(graph).map { positioned =>
-      val segments = positioned.path.segments :+ positioned.node.id.value
-      val position = segments.map(jsonString).mkString("[", ",", "]")
+      val position = positionText(positioned.path.segments :+ positioned.node.id.value)
       positioned.node match
         case e: Node.Effect[?, ?, ?, ?] =>
           s"$position\teffect\t${jsonString(e.outputSchema.ast.toString)}"
@@ -61,6 +60,13 @@ object Fingerprint:
         case _: Node.Gate[?, ?, ?, ?] => s"$position\tgate"
     }
     Fingerprint((s"$HeaderPrefix$Version" +: lines).mkString("", "\n", "\n"))
+
+  /**
+   * A position as the text writes it: the JSON array of its segments. The one renderer, shared by
+   * the text and by anything that must match a position against it, so the two cannot drift.
+   */
+  private[cairn] def positionText(segments: Iterable[String]): String =
+    segments.map(jsonString).mkString("[", ",", "]")
 
   /** One difference between a stored text and the current graph, at the level of positions. */
   enum Difference:

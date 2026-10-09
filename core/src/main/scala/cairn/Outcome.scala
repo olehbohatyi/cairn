@@ -20,4 +20,9 @@ private[cairn] enum Outcome[+O]:
  * `Suspended` is built from what this run evaluated and never from `pendingGates`, which can list
  * rows for gates a rebind removed.
  */
-final private[cairn] case class HeldGate(key: String, attempt: Attempt, since: java.time.Instant)
+final private[cairn] case class HeldGate(
+    key: String,
+    segments: Chunk[String],
+    attempt: Attempt,
+    since: java.time.Instant
+)

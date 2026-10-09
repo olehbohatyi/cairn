@@ -38,11 +38,20 @@ enum GraphError[+E]:
    */
   case BudgetCurrencyMismatch(nodeId: NodeId, mismatch: CurrencyMismatch)
 
-/**
- * `Suspended` is a *success* value, not an error — see CLAUDE.md, "Error model". A run that hits an
- * approval gate returns `Either[Suspended, O]`, never a `GraphError`.
- */
-final case class Suspended(runId: RunId, pendingNodeId: NodeId, reason: String)
+  /**
+   * `Interpreter.run` reached a gate it may not pass yet. Eighth case. It is the same condition
+   * `runOrSuspend` reports as a success value, `Left(Suspended)`; `run` returns `O` and has no
+   * value to give, so here it is a typed failure carrying the same data. Not a store failure and
+   * not a node failure: nothing failed.
+   */
+  case AwaitingApproval(suspended: Suspended)
+
+  /**
+   * A gate was decided `Deny`. Tenth by the plan's numbering (`RunBusy`, the ninth, comes with the
+   * lease). Terminal: a caller stops on it, where it retries a busy run. `decidedBy` is whoever
+   * recorded the decision, not verified.
+   */
+  case ApprovalDenied(nodeId: NodeId, decidedBy: String, reason: Option[String])
 
 /**
  * `micros` is a millionth of one unit of `currency` - a micro-dollar for `"USD"`, a micro-euro for

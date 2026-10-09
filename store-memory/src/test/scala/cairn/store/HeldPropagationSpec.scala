@@ -9,8 +9,11 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * A `Held` must travel up through every combinator unchanged and stop everything that would have
- * come after it. Nothing but the `Interpreter.holdAfter` seam produces one yet, so this is the test
- * the first real `Gate` relies on: it exists before `Gate` does.
+ * come after it. Each test holds a run at a real `Gate` whose `when` always asks for approval, and
+ * resumes it the way a caller would: by deciding the pending gates and running the graph again.
+ *
+ * The gate wraps its inner node, so the inner node's checkpoint is keyed `<gate>/<inner>` and the
+ * position a run is held at is the gate's own key.
  */
 object HeldPropagationSpec extends ZIOSpecDefault:
 
@@ -25,19 +28,16 @@ object HeldPropagationSpec extends ZIOSpecDefault:
   private def failing(id: String): Graph =
     Node.Effect[Any, String, Int, Int](NodeId(id), _ => ZIO.fail("boom"), intSchema)
 
-  private def outcome(
-      store: CheckpointStore,
-      graph: Graph,
-      held: Set[String],
-      onlyAt: Option[Attempt] = None
-  ): IO[GraphError[String], Outcome[Int]] =
-    Interpreter.holdAfter
-      .locally((id: NodeId, attempt: Attempt) =>
-        held.contains(id.value) && onlyAt.forall(_ == attempt)
-      )(
-        Interpreter.runOutcome(graph, 1, runId)
-      )
-      .provideEnvironment(ZEnvironment(store))
+  /** `inner` behind a gate named `G<name>` that asks for approval whenever `when` holds. */
+  private def gated[I](
+      name: String,
+      inner: Node[Any, String, I, Int],
+      when: Int => Boolean = _ => true
+  ): Node[Any, String, I, Int] =
+    Node.Gate(NodeId(s"G$name"), inner, when)
+
+  private def outcome(store: CheckpointStore, graph: Graph): IO[GraphError[String], Outcome[Int]] =
+    Interpreter.runOutcome(graph, 1, runId).provideEnvironment(ZEnvironment(store))
 
   private def heldKeys(o: Outcome[Int]): Chunk[String] = o match
     case Outcome.Held(at) => at.map(_.key)
@@ -47,11 +47,26 @@ object HeldPropagationSpec extends ZIOSpecDefault:
     case Outcome.Held(at) => at.map(_.attempt)
     case Outcome.Done(_) => Chunk.empty
 
-  private def listed(store: CheckpointStore): UIO[Chunk[Checkpoint]] =
-    store.list(runId).mapError(e => new RuntimeException(e.toString)).orDie
+  private def stored[A](effect: IO[StoreError, A]): UIO[A] =
+    effect.mapError(e => new RuntimeException(e.toString)).orDie
+
+  private def listed(store: CheckpointStore): UIO[Chunk[Checkpoint]] = stored(store.list(runId))
 
   private def keys(store: CheckpointStore): UIO[Chunk[String]] =
     listed(store).map(_.map(_.nodeId.value))
+
+  private def pendingKeys(store: CheckpointStore): UIO[Chunk[String]] =
+    stored(store.pendingGates(runId)).map(_.map(_.gate.value))
+
+  /** Grants every pending gate, as an approver would before the run is run again. */
+  private def grantAll(store: CheckpointStore): UIO[Unit] =
+    for
+      gates <- stored(store.pendingGates(runId))
+      now <- Clock.instant
+      _ <- ZIO.foreachDiscard(gates)(g =>
+        stored(store.decideGate(runId, g.gate, g.attempt, Decision.Grant, "test", None, now))
+      )
+    yield ()
 
   def spec = suite("a Held is never swallowed")(
     test("Seq: a held left stops the right, and holding again replays the left") {
@@ -59,15 +74,18 @@ object HeldPropagationSpec extends ZIOSpecDefault:
         store <- InMemoryStore.make
         left <- Ref.make(0)
         right <- Ref.make(0)
-        graph = Node.Seq(NodeId("s"), counted("h", left), counted("r", right))
-        first <- outcome(store, graph, Set("h"))
-        again <- outcome(store, graph, Set("h"))
+        graph = Node.Seq(NodeId("s"), gated("h", counted("h", left)), counted("r", right))
+        first <- outcome(store, graph)
+        again <- outcome(store, graph)
         committed <- keys(store)
+        pending <- pendingKeys(store)
         ranLeft <- left.get
         ranRight <- right.get
       yield assertTrue(
+        // the inner node committed, under the gate; nothing after it did
         committed.size == 1,
-        heldKeys(first) == Chunk(committed.head),
+        pending.size == 1,
+        heldKeys(first) == pending,
         again == first,
         ranLeft == 1,
         ranRight == 0
@@ -82,20 +100,20 @@ object HeldPropagationSpec extends ZIOSpecDefault:
         joined = new AtomicBoolean(false)
         graph = Node.FanOut[Any, String, Int, Int](
           NodeId("f"),
-          NonEmptyChunk(counted("a", a), counted("h", h), counted("b", b)),
+          NonEmptyChunk(counted("a", a), gated("h", counted("h", h)), counted("b", b)),
           _ =>
             joined.set(true)
             0
         )
-        result <- outcome(store, graph, Set("h"))
+        result <- outcome(store, graph)
         committed <- keys(store)
-        held = committed.filter(_.contains("h"))
+        pending <- pendingKeys(store)
         ranA <- a.get
         ranB <- b.get
       yield assertTrue(
         committed.size == 3,
-        held.size == 1,
-        heldKeys(result) == Chunk(held.head),
+        pending.size == 1,
+        heldKeys(result) == pending,
         ranA == 1,
         ranB == 1,
         !joined.get
@@ -107,13 +125,17 @@ object HeldPropagationSpec extends ZIOSpecDefault:
         calls <- Ref.make(0)
         graph = Node.FanOut[Any, String, Int, Int](
           NodeId("f"),
-          NonEmptyChunk(counted("x", calls), counted("y", calls), counted("z", calls)),
+          NonEmptyChunk(
+            gated("x", counted("x", calls)),
+            counted("y", calls),
+            gated("z", counted("z", calls))
+          ),
           _ => 0
         )
-        result <- outcome(store, graph, Set("x", "z"))
+        result <- outcome(store, graph)
       yield result match
         case Outcome.Held(at) =>
-          assertTrue(at.size == 2, at(0).key.contains("x"), at(1).key.contains("z"))
+          assertTrue(at.size == 2, at(0).key.contains("Gx"), at(1).key.contains("Gz"))
         case Outcome.Done(_) => assertNever("expected Held")
     },
     test("FanOut: held positions follow branch index, not completion order or string order") {
@@ -125,12 +147,18 @@ object HeldPropagationSpec extends ZIOSpecDefault:
         calls <- Ref.make(0)
         branches = Chunk.tabulate(11) {
           case 2 =>
-            Node.Effect[Any, String, Int, Int](NodeId("h2"), i => release.await.as(i), intSchema)
+            gated(
+              "h2",
+              Node.Effect[Any, String, Int, Int](NodeId("h2"), i => release.await.as(i), intSchema)
+            )
           case 10 =>
-            Node.Effect[Any, String, Int, Int](
-              NodeId("h10"),
-              i => release.succeed(()).as(i),
-              intSchema
+            gated(
+              "h10",
+              Node.Effect[Any, String, Int, Int](
+                NodeId("h10"),
+                i => release.succeed(()).as(i),
+                intSchema
+              )
             )
           case i => counted(s"b$i", calls)
         }
@@ -139,10 +167,10 @@ object HeldPropagationSpec extends ZIOSpecDefault:
           NonEmptyChunk(branches.head, branches.tail*),
           _ => 0
         )
-        result <- outcome(store, graph, Set("h2", "h10"))
+        result <- outcome(store, graph)
       yield result match
         case Outcome.Held(at) =>
-          assertTrue(at.size == 2, at(0).key.contains("h2"), at(1).key.contains("h10"))
+          assertTrue(at.size == 2, at(0).key.contains("Gh2"), at(1).key.contains("Gh10"))
         case Outcome.Done(_) => assertNever("expected Held")
     },
     test("FanOut: a failing branch still wins over a held one") {
@@ -151,10 +179,10 @@ object HeldPropagationSpec extends ZIOSpecDefault:
         calls <- Ref.make(0)
         graph = Node.FanOut[Any, String, Int, Int](
           NodeId("f"),
-          NonEmptyChunk(counted("h", calls), failing("bad")),
+          NonEmptyChunk(gated("h", counted("h", calls)), failing("bad")),
           _ => 0
         )
-        result <- outcome(store, graph, Set("h")).either
+        result <- outcome(store, graph).either
       yield assertTrue(result == Left(GraphError.NodeFailed(NodeId("bad"), "boom")))
     },
     test(
@@ -163,17 +191,22 @@ object HeldPropagationSpec extends ZIOSpecDefault:
       // Pins the caveat to "siblings finish": that holds only when no branch fails first.
       for
         store <- InMemoryStore.make
-        slow = Node.Effect[Any, String, Int, Int](NodeId("h"), _ => ZIO.never, intSchema)
+        slow = gated(
+          "h",
+          Node.Effect[Any, String, Int, Int](NodeId("h"), _ => ZIO.never, intSchema)
+        )
         graph = Node.FanOut[Any, String, Int, Int](
           NodeId("f"),
           NonEmptyChunk(slow, failing("bad")),
           _ => 0
         )
-        result <- outcome(store, graph, Set("h")).either
+        result <- outcome(store, graph).either
         committed <- keys(store)
+        pending <- pendingKeys(store)
       yield assertTrue(
         result == Left(GraphError.NodeFailed(NodeId("bad"), "boom")),
-        committed.isEmpty
+        committed.isEmpty,
+        pending.isEmpty
       )
     } @@ TestAspect.timeout(10.seconds),
     test("Loop: a held body runs no accept and does not advance the attempt; resume carries on") {
@@ -188,18 +221,20 @@ object HeldPropagationSpec extends ZIOSpecDefault:
         )
         graph: Graph = Node.Loop[Any, String, Int, Int](
           NodeId("loop"),
-          loopBody,
+          gated("l", loopBody),
           _ => accepts.update(_ + 1).as(true),
           max = 3
         )
-        first <- outcome(store, graph, Set("l"))
+        first <- outcome(store, graph)
         checkpoints <- listed(store)
+        pending <- pendingKeys(store)
         acceptsWhileHeld <- accepts.get
-        resumed <- outcome(store, graph, Set.empty)
+        _ <- grantAll(store)
+        resumed <- outcome(store, graph)
         bodyRuns <- body.get
         acceptRuns <- accepts.get
       yield assertTrue(
-        heldKeys(first) == Chunk(checkpoints.head.nodeId.value),
+        heldKeys(first) == pending,
         // one checkpoint, at the first attempt: no verdict row, no second attempt
         checkpoints.size == 1,
         checkpoints.head.attempt == Attempt.first,
@@ -221,22 +256,25 @@ object HeldPropagationSpec extends ZIOSpecDefault:
           },
           intSchema
         )
+        // attempt 0 produces 10, which needs no approval; attempt 1 produces 11, which does
         graph: Graph = Node.Loop[Any, String, Int, Int](
           NodeId("loop"),
-          loopBody,
+          gated("l", loopBody, when = _ == 11),
           out => accepted.update(_ :+ out).as(out == 11),
           max = 3
         )
-        first <- outcome(store, graph, Set("l"), onlyAt = Some(Attempt.first.next))
+        first <- outcome(store, graph)
         checkpoints <- listed(store)
-        resumed <- outcome(store, graph, Set.empty)
+        pending <- pendingKeys(store)
+        _ <- grantAll(store)
+        resumed <- outcome(store, graph)
         bodies <- bodyRuns.get
         verdicts <- accepted.get
       yield assertTrue(
-        // body 0, the verdict on it, and body 1, which is held
+        // body 0, the verdict on it, and body 1, which is behind the held gate
         checkpoints.size == 3,
         checkpoints.count(_.attempt == Attempt.first.next) == 1,
-        heldKeys(first) == Chunk("loop/l"),
+        heldKeys(first) == pending,
         // the hold names the attempt it happened at, not attempt 0
         heldAttempts(first) == Chunk(Attempt.first.next),
         resumed == Outcome.Done(11),
@@ -252,15 +290,17 @@ object HeldPropagationSpec extends ZIOSpecDefault:
         judged <- Ref.make(0)
         judge = new Node.Verify.Judge[Any, String, Int]:
           def check(output: Int): IO[String, Boolean] = judged.update(_ + 1).as(true)
-        graph: Graph = Node.Verify(NodeId("v"), counted("i", inner), judge)
-        first <- outcome(store, graph, Set("i"))
+        graph: Graph = Node.Verify(NodeId("v"), gated("i", counted("i", inner)), judge)
+        first <- outcome(store, graph)
         committed <- keys(store)
+        pending <- pendingKeys(store)
         judgedWhileHeld <- judged.get
-        resumed <- outcome(store, graph, Set.empty)
+        _ <- grantAll(store)
+        resumed <- outcome(store, graph)
         innerRuns <- inner.get
         judgeRuns <- judged.get
       yield assertTrue(
-        heldKeys(first) == Chunk(committed.head),
+        heldKeys(first) == pending,
         committed.size == 1,
         judgedWhileHeld == 0,
         resumed == Outcome.Done(2),
@@ -268,16 +308,26 @@ object HeldPropagationSpec extends ZIOSpecDefault:
         judgeRuns == 1
       )
     },
-    test("the public run has no value for a Held, so it is a defect and not a result") {
+    test("the public run fails a held gate as AwaitingApproval, and runOrSuspend returns it") {
       for
         store <- InMemoryStore.make
         calls <- Ref.make(0)
-        exit <- Interpreter.holdAfter
-          .locally((id: NodeId, _: Attempt) => id == NodeId("h"))(
-            Interpreter.run(counted("h", calls), 1, runId)
+        graph = gated("h", counted("h", calls))
+        env = ZEnvironment(store)
+        viaRun <- Interpreter.run(graph, 1, runId).provideEnvironment(env).either
+        viaSuspend <- Interpreter.runOrSuspend(graph, 1, runId).provideEnvironment(env)
+        pending <- stored(store.pendingGates(runId))
+      yield (viaRun, viaSuspend) match
+        case (Left(GraphError.AwaitingApproval(a)), Left(b)) =>
+          assertTrue(
+            a == b,
+            a.runId == runId,
+            a.pending.size == 1,
+            a.pending.head.key == pending.head.gate,
+            a.pending.head.segments == List("Gh"),
+            a.pending.head.attempt == Attempt.first,
+            a.pending.head.since == pending.head.evaluatedAt
           )
-          .provideEnvironment(ZEnvironment(store))
-          .exit
-      yield assertTrue(exit.causeOption.exists(_.isDie))
+        case other => assertNever(s"expected a suspension from both, got $other")
     }
   )
