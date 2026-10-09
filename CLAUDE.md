@@ -118,8 +118,8 @@ Getting this wrong forces a painful refactor later.
 
 On `run`, which returns `O` and so has no value to give for a held gate, the same
 condition is a typed failure, `GraphError.AwaitingApproval`, the eighth case
-(`BudgetCurrencyMismatch` is the seventh), carrying the same data as `Suspended` (see "Gate and suspension" in Open
-decisions). `Suspended` remains a success value on `runOrSuspend`.
+(`BudgetCurrencyMismatch` is the seventh), carrying the same data as `Suspended`
+(see "Gate and suspension" in Open decisions). `Suspended` remains a success value on `runOrSuspend`.
 
 ## Checkpoint contract
 
@@ -1246,20 +1246,35 @@ Recorded at the code that would change, not just here.
     mix test extended to every gate and lease operation (fails with `deadlock
     detected` when `evaluateGate` and `decideGate` are made to take a second run's
     lock), `NoneStoreGateSpec` (3) and `InMemoryLeaseSpec` (2, the expiry
-    boundary under `TestClock`). Broken 28 ways beyond the locks, 26 caught: per
-    store, evaluate overwriting on a second call, decide updating a decided row,
-    decide writing no audit row, a stale decide writing one, `delete` removing
-    the audit, keeping gate state and keeping the lease, claim never taking over
-    an expired lease and always taking over, renew ignoring the token, release
-    ignoring the token, the token resetting on `delete`, and two claims getting
-    one token; plus the expiry comparison. The two not caught: Postgres's `<`
-    for `<=`, which a real clock cannot reach (its in-memory twin is caught only
-    by `InMemoryLeaseSpec`, the contract passing), and a first version of the
-    Postgres token reset (`max(token) + 1` over every row), which kept increasing
-    whenever another run held a lease; the faithful version, a per-run counter,
-    is caught by two tests. The `Gate` case for `PositionDriftSpec` is a step (c)
-    dependency, with the fingerprint's `gate` line already pinned.
+    boundary under `TestClock`). Content mutations beyond the locks: 29 runs, 27
+    caught, one uncatchable by construction and one invalid mutation, replaced.
+    Per store: evaluate overwriting on a second call, decide updating a decided
+    row, decide writing no audit row, a stale decide writing one, `delete`
+    removing the audit, keeping gate state and keeping the lease, claim never
+    taking over an expired lease and always taking over, renew ignoring the
+    token, release ignoring the token, the token resetting on `delete`, two
+    claims getting one token, and the expiry comparison off by one. The
+    uncatchable one is Postgres's `<` for `<=`: a real clock cannot land on the
+    boundary, so it rests on the SQL text, and its in-memory twin is caught only
+    by `InMemoryLeaseSpec` (the contract passes). The invalid one was a first
+    Postgres token reset, `max(token) + 1` over every row, which kept increasing
+    whenever another run held a lease, so it was not a reset; the faithful
+    version, a per-run counter, is caught by two tests. The `Gate` case for
+    `PositionDriftSpec` is a step (c) dependency, with the fingerprint's `gate`
+    line already pinned.
+  - Tokens have gaps: `nextval` fires inside the claim's `INSERT` even when the
+    upsert is then refused, so a refused claim consumes a number. Only that
+    tokens increase matters.
+  - Operator procedure after deleting a run that is still executing. A zombie
+    can write a gate row (or a checkpoint) after the delete; the restart is then
+    refused with `BindingMissing`, and the remedy is to delete the run a second
+    time, once the zombie has stopped. Recovery needing two deletes is odd and is
+    stated here so nobody finds it by surprise.
   - Decided: `GraphError.AwaitingApproval` is the eighth case, `RunBusy(runId,
     holder, expiresAt)` the ninth (a caller retries it later; raised only for
-    gate-bearing graphs) and `ApprovalDenied` the tenth (a caller stops on it). A
-    lease lost mid-run reuses `RunBusy`, reading the current holder back.
+    gate-bearing graphs) and `ApprovalDenied` the tenth (a caller stops on it).
+    A lease lost mid-run is `RunBusy` when `Renewal.Lost` names a current holder,
+    and `StoreError.LeaseLost(runId)` when the lease row is gone (a delete); the
+    holder is read in the same transaction as the failed renewal, never by a
+    probing claim. Defaults: lease 30 s, renewal every L/3, a random per-process
+    holder id that is informational, all validated at construction.
