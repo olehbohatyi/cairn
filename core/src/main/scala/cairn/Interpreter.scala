@@ -43,7 +43,8 @@ object Interpreter:
     runOutcome(node, input, runId).flatMap {
       case Outcome.Done(value) => ZIO.succeed(value)
       // Unreachable until `Gate` is interpreted: only the test seam produces a `Held`.
-      case Outcome.Held(at) => notYetInterpreted(node.id, s"Week 5: held at ${at.mkString(", ")}")
+      case Outcome.Held(at) =>
+        notYetInterpreted(node.id, s"Week 5: held at ${at.map(_.key).mkString(", ")}")
     }
 
   private[cairn] def runOutcome[R, E, I, O](
@@ -111,9 +112,12 @@ object Interpreter:
     node match
       case n: Node.Effect[R, E, I, O] =>
         effect(n, input, runId, attempt, path).flatMap(value =>
-          holdAfter.get.map(held =>
-            if held(n.id, attempt) then Outcome.Held(NonEmptyChunk(path.qualify(n.id).value))
-            else Outcome.Done(value)
+          holdAfter.get.flatMap(held =>
+            if held(n.id, attempt) then
+              Clock.instant.map(now =>
+                Outcome.Held(NonEmptyChunk(HeldGate(path.qualify(n.id).value, attempt, now)))
+              )
+            else ZIO.succeed(Outcome.Done(value))
           )
         )
 

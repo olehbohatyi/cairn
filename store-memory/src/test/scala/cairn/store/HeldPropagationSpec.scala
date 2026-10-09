@@ -39,6 +39,14 @@ object HeldPropagationSpec extends ZIOSpecDefault:
       )
       .provideEnvironment(ZEnvironment(store))
 
+  private def heldKeys(o: Outcome[Int]): Chunk[String] = o match
+    case Outcome.Held(at) => at.map(_.key)
+    case Outcome.Done(_) => Chunk.empty
+
+  private def heldAttempts(o: Outcome[Int]): Chunk[Attempt] = o match
+    case Outcome.Held(at) => at.map(_.attempt)
+    case Outcome.Done(_) => Chunk.empty
+
   private def listed(store: CheckpointStore): UIO[Chunk[Checkpoint]] =
     store.list(runId).mapError(e => new RuntimeException(e.toString)).orDie
 
@@ -59,7 +67,7 @@ object HeldPropagationSpec extends ZIOSpecDefault:
         ranRight <- right.get
       yield assertTrue(
         committed.size == 1,
-        first == Outcome.Held(NonEmptyChunk(committed.head)),
+        heldKeys(first) == Chunk(committed.head),
         again == first,
         ranLeft == 1,
         ranRight == 0
@@ -87,7 +95,7 @@ object HeldPropagationSpec extends ZIOSpecDefault:
       yield assertTrue(
         committed.size == 3,
         held.size == 1,
-        result == Outcome.Held(NonEmptyChunk(held.head)),
+        heldKeys(result) == Chunk(held.head),
         ranA == 1,
         ranB == 1,
         !joined.get
@@ -105,7 +113,7 @@ object HeldPropagationSpec extends ZIOSpecDefault:
         result <- outcome(store, graph, Set("x", "z"))
       yield result match
         case Outcome.Held(at) =>
-          assertTrue(at.size == 2, at(0).contains("x"), at(1).contains("z"))
+          assertTrue(at.size == 2, at(0).key.contains("x"), at(1).key.contains("z"))
         case Outcome.Done(_) => assertNever("expected Held")
     },
     test("FanOut: held positions follow branch index, not completion order or string order") {
@@ -134,7 +142,7 @@ object HeldPropagationSpec extends ZIOSpecDefault:
         result <- outcome(store, graph, Set("h2", "h10"))
       yield result match
         case Outcome.Held(at) =>
-          assertTrue(at.size == 2, at(0).contains("h2"), at(1).contains("h10"))
+          assertTrue(at.size == 2, at(0).key.contains("h2"), at(1).key.contains("h10"))
         case Outcome.Done(_) => assertNever("expected Held")
     },
     test("FanOut: a failing branch still wins over a held one") {
@@ -191,7 +199,7 @@ object HeldPropagationSpec extends ZIOSpecDefault:
         bodyRuns <- body.get
         acceptRuns <- accepts.get
       yield assertTrue(
-        first == Outcome.Held(NonEmptyChunk(checkpoints.head.nodeId.value)),
+        heldKeys(first) == Chunk(checkpoints.head.nodeId.value),
         // one checkpoint, at the first attempt: no verdict row, no second attempt
         checkpoints.size == 1,
         checkpoints.head.attempt == Attempt.first,
@@ -228,7 +236,9 @@ object HeldPropagationSpec extends ZIOSpecDefault:
         // body 0, the verdict on it, and body 1, which is held
         checkpoints.size == 3,
         checkpoints.count(_.attempt == Attempt.first.next) == 1,
-        first == Outcome.Held(NonEmptyChunk("loop/l")),
+        heldKeys(first) == Chunk("loop/l"),
+        // the hold names the attempt it happened at, not attempt 0
+        heldAttempts(first) == Chunk(Attempt.first.next),
         resumed == Outcome.Done(11),
         // each body ran once and each verdict was computed once: attempt 0's was replayed
         bodies == 2,
@@ -250,7 +260,7 @@ object HeldPropagationSpec extends ZIOSpecDefault:
         innerRuns <- inner.get
         judgeRuns <- judged.get
       yield assertTrue(
-        first == Outcome.Held(NonEmptyChunk(committed.head)),
+        heldKeys(first) == Chunk(committed.head),
         committed.size == 1,
         judgedWhileHeld == 0,
         resumed == Outcome.Done(2),

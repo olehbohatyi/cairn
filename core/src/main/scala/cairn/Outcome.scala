@@ -12,4 +12,12 @@ import zio.*
  */
 private[cairn] enum Outcome[+O]:
   case Done(value: O)
-  case Held(at: NonEmptyChunk[String])
+  case Held(at: NonEmptyChunk[HeldGate])
+
+/**
+ * One gate a run is held at: its encoded store key, the loop attempt it was evaluated at, and when
+ * it was evaluated. A `Gate` takes the last two from the `GateState` its evaluation returned, so a
+ * `Suspended` is built from what this run evaluated and never from `pendingGates`, which can list
+ * rows for gates a rebind removed.
+ */
+final private[cairn] case class HeldGate(key: String, attempt: Attempt, since: java.time.Instant)
