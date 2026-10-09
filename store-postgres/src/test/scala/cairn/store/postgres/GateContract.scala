@@ -525,6 +525,20 @@ object GateContract:
           yield assertTrue(renewed == Renewal.Lost(None))
         }
       },
+      test(
+        "taken over and then released: the first token is Lost with no holder, same as a delete"
+      ) {
+        val run = RunId("l-lost-takeover-released")
+        withStore { store =>
+          for
+            first <- store.claimRun(run, "pod-a", Lease)
+            _ <- ZIO.sleep(PastLease)
+            second <- store.claimRun(run, "pod-b", 10.seconds)
+            _ <- store.releaseRun(run, tokenOf(second))
+            renewed <- store.renewRun(run, tokenOf(first), 10.seconds)
+          yield assertTrue(second.isInstanceOf[Claim.Acquired], renewed == Renewal.Lost(None))
+        }
+      },
       test("a lease taken over: the old token is Lost and names the new holder and its expiry") {
         val run = RunId("l-lost-takeover")
         withStore { store =>

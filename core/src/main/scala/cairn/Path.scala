@@ -73,7 +73,9 @@ object Path:
    * The segment list an ordinary key was encoded from, or `None` for a key no ordinary segment list
    * encodes to: a verdict key (its marker is an unescaped `~`, which `escape` never produces), or
    * text with a stray or dangling backslash. Partial on purpose; the inverse of [[encode]] on its
-   * image, which `PathEncodingSpec` checks over the whole enumeration.
+   * image, which `PathEncodingSpec` checks over the whole enumeration. The empty segment list and
+   * the one-segment list `[""]` both encode to the empty key and decode to the latter; that never
+   * matters, because `qualify` always yields at least one segment.
    */
   private[cairn] def decode(key: String): Option[List[String]] =
     @scala.annotation.tailrec

@@ -86,6 +86,16 @@ object GateDecisionsSpec extends ZIOSpecDefault:
         audit.isEmpty
       )
     },
+    test("a real position that is not a gate is refused, with its genuine key and segments") {
+      for
+        store <- InMemoryStore.make
+        gate <- held(store, withGate)
+        // the Effect `a`, before the gate: a real node, a consistent key, a position in the graph
+        effect = PendingGate(NodeId("s#0/a"), List("s#0", "a"), Attempt.first, gate.since)
+        result <- provide(store)(GateDecisions.decide(runId, effect, Decision.Grant, "ana", None))
+        audit <- store.gateDecisions(runId)
+      yield assertTrue(result == DecideResult.NotAGate, audit.isEmpty)
+    },
     test("a key that does not encode the segments given is refused, however real each is") {
       for
         store <- InMemoryStore.make

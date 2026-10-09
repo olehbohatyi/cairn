@@ -142,9 +142,9 @@ enum StoreError:
   /**
    * A run stopped itself rather than overlap whoever resumes next, and no other holder is known to
    * name (when one is, the failure is `GraphError.RunBusy`). `reason` says which of two different
-   * causes: the lease row was gone while the run still held its token, which only a `delete` of the
-   * run does, or the holder could not confirm a renewal in time, a slow or partitioned store. An
-   * operator acts differently on each.
+   * causes: the lease row was gone while the run still held its token (a `delete` of the run, or a
+   * takeover that has since finished and released), or the holder could not confirm a renewal in
+   * time, a slow or partitioned store. An operator acts differently on each.
    */
   case LeaseLost(runId: RunId, reason: LeaseLossReason)
 
@@ -158,16 +158,21 @@ enum StoreError:
         s"${StoreError.renderVersion(supplied)}; ${StoreError.renderStructure(structure)}"
     case StoreError.BindingMissing(runId) =>
       s"run ${runId.value} has checkpoints but no binding to a graph"
-    case StoreError.LeaseLost(runId, LeaseLossReason.Deleted) =>
-      s"run ${runId.value} was deleted while it was running; stop whatever else is running it"
+    case StoreError.LeaseLost(runId, LeaseLossReason.Gone) =>
+      s"run ${runId.value}: its lease is gone, either because the run was deleted or because " +
+        "another process took it over and has since released it"
     case StoreError.LeaseLost(runId, LeaseLossReason.Unconfirmed) =>
       s"run ${runId.value} could not confirm its lease in time and stopped; the store may be slow"
     case other => other.toString
 
 /** Why a run lost its lease with no other holder to name. See [[StoreError.LeaseLost]]. */
 enum LeaseLossReason:
-  /** The lease row was gone while the run still held its token: the run was deleted. */
-  case Deleted
+  /**
+   * The lease row was gone while the run still held its token. Two things do that, and the row
+   * alone cannot tell them apart: the run was deleted, or another process took the lease over and
+   * finished, which releases it. Not named `Deleted` for that reason.
+   */
+  case Gone
 
   /** A renewal was not confirmed within the margin before expiry. */
   case Unconfirmed
