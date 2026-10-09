@@ -51,6 +51,30 @@ object PathEncodingSpec extends ZIOSpecDefault:
         keys.toSet.size == 5652
       )
     },
+    test("decode inverts encode for every ordinary key in the enumeration") {
+      val undone = lists.map(segments => Path.decode(Path.encode(segments).value))
+      assertTrue(
+        lists.size == 1884,
+        undone == lists.map(segments => Some(segments.toList))
+      )
+    },
+    test("decode is partial: a verdict key and malformed text decode to nothing") {
+      val verdicts = lists.flatMap(segments =>
+        Vector(
+          Path.encodeVerdict(segments, Path.Verdict.Accept).value,
+          Path.encodeVerdict(segments, Path.Verdict.Judge).value
+        )
+      )
+      assertTrue(
+        verdicts.forall(key => Path.decode(key).isEmpty),
+        Path.decode("a\\x").isEmpty,
+        Path.decode("a\\").isEmpty,
+        Path.decode("a~b").isEmpty,
+        // an escaped slash is part of one segment, not a separator
+        Path.decode("a\\/b") == Some(List("a/b")),
+        Path.decode("a/b") == Some(List("a", "b"))
+      )
+    },
     test("a verdict can never be spelled as a path plus an ordinary id") {
       assertTrue(
         Path.encodeVerdict(Chunk("l"), Path.Verdict.Accept) == NodeId("l/~accept"),

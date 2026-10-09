@@ -69,6 +69,25 @@ object Path:
     }
     out.toString
 
+  /**
+   * The segment list an ordinary key was encoded from, or `None` for a key no ordinary segment list
+   * encodes to: a verdict key (its marker is an unescaped `~`, which `escape` never produces), or
+   * text with a stray or dangling backslash. Partial on purpose; the inverse of [[encode]] on its
+   * image, which `PathEncodingSpec` checks over the whole enumeration.
+   */
+  private[cairn] def decode(key: String): Option[List[String]] =
+    @scala.annotation.tailrec
+    def loop(rest: List[Char], current: List[Char], done: List[String]): Option[List[String]] =
+      rest match
+        case Nil => Some((current.reverse.mkString :: done).reverse)
+        case '\\' :: c :: tail if c == '\\' || c == '/' || c == '~' =>
+          loop(tail, c :: current, done)
+        case '\\' :: _ => None
+        case '/' :: tail => loop(tail, Nil, current.reverse.mkString :: done)
+        case '~' :: _ => None
+        case c :: tail => loop(tail, c :: current, done)
+    loop(key.toList, Nil, Nil)
+
   /** The store key of an ordinary node at this segment list. */
   private[cairn] def encode(segments: Chunk[String]): NodeId =
     NodeId(segments.map(escape).mkString("/"))

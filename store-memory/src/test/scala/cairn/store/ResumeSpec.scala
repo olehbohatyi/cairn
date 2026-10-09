@@ -1,0 +1,172 @@
+package cairn.store
+
+import cairn.*
+import zio.*
+import zio.schema.Schema
+import zio.test.*
+
+/**
+ * `resume` decides and runs again. A decision made the same way before is a retried request and
+ * proceeds; the opposite decision, a missing gate or an unbound run runs nothing.
+ */
+object ResumeSpec extends ZIOSpecDefault:
+
+  private given intSchema: Schema[Int] = Schema.primitive[Int]
+
+  private type Graph = Node[Any, String, Int, Int]
+  private val runId = RunId("resume")
+
+  private def counted(id: String, calls: Ref[Int]): Graph =
+    Node.Effect[Any, String, Int, Int](NodeId(id), i => calls.update(_ + 1).as(i + 1), intSchema)
+
+  private def gated(id: String, inner: Graph): Graph = Node.Gate(NodeId(id), inner, _ => true)
+
+  private def graph(before: Ref[Int], after: Ref[Int]): Graph =
+    Node.Seq(NodeId("s"), gated("g", counted("pre", before)), counted("post", after))
+
+  private def firstGate(store: CheckpointStore, g: Graph): IO[GraphError[String], PendingGate] =
+    Interpreter.runOrSuspend(g, 1, runId).provideEnvironment(ZEnvironment(store)).flatMap {
+      case Left(suspended) => ZIO.succeed(suspended.pending.head)
+      case Right(_) => ZIO.dieMessage("expected the run to hold")
+    }
+
+  private def resume(
+      store: CheckpointStore,
+      g: Graph,
+      gate: PendingGate,
+      decision: Decision,
+      by: String = "ana"
+  ) =
+    Interpreter
+      .resume(g, 1, runId, gate, decision, by, None)
+      .provideEnvironment(ZEnvironment(store))
+
+  def spec = suite("resume")(
+    test("a grant decides the gate and runs the rest, once") {
+      for
+        store <- InMemoryStore.make
+        before <- Ref.make(0)
+        after <- Ref.make(0)
+        g = graph(before, after)
+        gate <- firstGate(store, g)
+        resumed <- resume(store, g, gate, Decision.Grant)
+        pre <- before.get
+        post <- after.get
+      yield assertTrue(resumed == Resumed.Ran(Right(3)), pre == 1, post == 1)
+    },
+    test("a denial decides the gate and the run fails with ApprovalDenied, running nothing after") {
+      for
+        store <- InMemoryStore.make
+        before <- Ref.make(0)
+        after <- Ref.make(0)
+        g = graph(before, after)
+        gate <- firstGate(store, g)
+        result <- resume(store, g, gate, Decision.Deny, by = "bo").either
+        post <- after.get
+      yield assertTrue(
+        result == Left(GraphError.ApprovalDenied(NodeId("g"), "bo", None)),
+        post == 0
+      )
+    },
+    test("a crash between the decision and the run leaves a decided gate that a retry resumes") {
+      for
+        store <- InMemoryStore.make
+        before <- Ref.make(0)
+        after <- Ref.make(0)
+        g = graph(before, after)
+        gate <- firstGate(store, g)
+        // the decision is recorded, then the process dies before it can run
+        decided <- GateDecisions
+          .decide(runId, gate, Decision.Grant, "ana", None)
+          .provideEnvironment(ZEnvironment(store))
+        ranBefore <- after.get
+        retried <- resume(store, g, gate, Decision.Grant)
+        post <- after.get
+      yield assertTrue(
+        decided == DecideResult.Decided,
+        ranBefore == 0,
+        retried == Resumed.Ran(Right(3)),
+        post == 1
+      )
+    },
+    test("a retry by someone else, the same decision, proceeds; the audit shows only the first") {
+      for
+        store <- InMemoryStore.make
+        before <- Ref.make(0)
+        after <- Ref.make(0)
+        g = graph(before, after)
+        gate <- firstGate(store, g)
+        _ <- resume(store, g, gate, Decision.Grant, by = "ana")
+        again <- resume(store, g, gate, Decision.Grant, by = "bo")
+        audit <- store.gateDecisions(runId)
+        post <- after.get
+      yield assertTrue(
+        again == Resumed.Ran(Right(3)),
+        audit.map(_.decidedBy) == Chunk("ana"),
+        // replayed, not run again
+        post == 1
+      )
+    },
+    test("the opposite decision to one already made runs nothing") {
+      for
+        store <- InMemoryStore.make
+        before <- Ref.make(0)
+        after <- Ref.make(0)
+        g = graph(before, after)
+        gate <- firstGate(store, g)
+        _ <- GateDecisions
+          .decide(runId, gate, Decision.Grant, "ana", None)
+          .provideEnvironment(ZEnvironment(store))
+        opposite <- resume(store, g, gate, Decision.Deny, by = "bo")
+        post <- after.get
+        state <- store.gateState(runId, gate.key, gate.attempt)
+      yield opposite match
+        case Resumed.NotApplied(DecideResult.AlreadyDecided(current)) =>
+          assertTrue(
+            current.status == GateStatus.Granted,
+            post == 0,
+            state.map(_.status) == Some(GateStatus.Granted)
+          )
+        case other => assertNever(s"expected NotApplied(AlreadyDecided), got $other")
+    },
+    test("a position that is not a gate, and an unbound run, run nothing") {
+      for
+        store <- InMemoryStore.make
+        before <- Ref.make(0)
+        after <- Ref.make(0)
+        g = graph(before, after)
+        gate <- firstGate(store, g)
+        notAGate <- resume(store, g, gate.copy(segments = List("s#1", "post")), Decision.Grant)
+        fresh <- InMemoryStore.make
+        unbound <- Interpreter
+          .resume(g, 1, runId, gate, Decision.Grant, "ana", None)
+          .provideEnvironment(ZEnvironment(fresh))
+        post <- after.get
+      yield assertTrue(
+        notAGate == Resumed.NotApplied(DecideResult.NotAGate),
+        unbound == Resumed.NotApplied(DecideResult.RunNotBound),
+        post == 0
+      )
+    },
+    test("after the grant the run can hold again at the next gate") {
+      for
+        store <- InMemoryStore.make
+        before <- Ref.make(0)
+        after <- Ref.make(0)
+        second <- Ref.make(0)
+        g: Graph = Node.Seq(
+          NodeId("s"),
+          gated("g", counted("pre", before)),
+          gated("h", counted("post", after))
+        )
+        gate <- firstGate(store, g)
+        resumed <- resume(store, g, gate, Decision.Grant)
+      yield resumed match
+        case Resumed.Ran(Left(suspended)) =>
+          assertTrue(
+            suspended.pending.size == 1,
+            suspended.pending.head.segments == List("s#1", "h")
+          )
+        case other => assertNever(s"expected a hold at the second gate, got $other")
+    }
+  )

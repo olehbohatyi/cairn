@@ -65,6 +65,39 @@ object Interpreter:
         )
     }
 
+  /**
+   * Records a decision for `gate` and runs the graph again, under the same `RunId`. A decision
+   * already made the same way is a retried request and proceeds, whoever made the first (the audit
+   * shows only that first one). The opposite decision, a gate that is not there, or an unbound run
+   * runs nothing and says why. The root `input` is not stored: a different input under the same
+   * `RunId` is ignored for every node already committed, so the `RunId` must come from the input's
+   * identity. A crash between the decision and the run leaves a decided gate and no run, which a
+   * retry of the same call resumes.
+   */
+  def resume[R, E, I, O](
+      node: Node[R, E, I, O],
+      input: I,
+      runId: RunId,
+      gate: PendingGate,
+      decision: Decision,
+      decidedBy: String,
+      reason: Option[String]
+  ): ZIO[R & CheckpointStore, GraphError[E], Resumed[O]] =
+    def sameDecision(status: GateStatus): Boolean = (status, decision) match
+      case (GateStatus.Granted, Decision.Grant) => true
+      case (GateStatus.Denied, Decision.Deny) => true
+      case _ => false
+    GateDecisions
+      .decide(runId, gate, decision, decidedBy, reason)
+      .mapError(GraphError.StoreFailed(node.id, _))
+      .flatMap {
+        case DecideResult.Decided =>
+          runOrSuspend(node, input, runId).map(Resumed.Ran(_))
+        case DecideResult.AlreadyDecided(current) if sameDecision(current.status) =>
+          runOrSuspend(node, input, runId).map(Resumed.Ran(_))
+        case other => ZIO.succeed(Resumed.NotApplied(other))
+      }
+
   private[cairn] def runOutcome[R, E, I, O](
       node: Node[R, E, I, O],
       input: I,

@@ -68,6 +68,20 @@ object Fingerprint:
   private[cairn] def positionText(segments: Iterable[String]): String =
     segments.map(jsonString).mkString("[", ",", "]")
 
+  /**
+   * The positions, as `positionText` writes them, of the `gate` lines of a stored text. For the
+   * check that a decision names a gate the run is bound to. `Left` when the text is not one this
+   * build can read, with the same classification `compare` gives.
+   */
+  private[cairn] def gatePositions(stored: String): Either[Comparison, Set[String]] =
+    readHeader(stored) match
+      case Left(reason) => Left(Comparison.Unreadable(reason))
+      case Right(version) if version != Version => Left(Comparison.FormatChanged(version, Version))
+      case Right(_) =>
+        readEntries(stored).left
+          .map(Comparison.Unreadable(_))
+          .map(_.collect { case e if e.kind == "gate" => e.position }.toSet)
+
   /** One difference between a stored text and the current graph, at the level of positions. */
   enum Difference:
     /** In the stored text, not in the current graph. `position` is the array as written. */
