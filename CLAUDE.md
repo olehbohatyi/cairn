@@ -119,7 +119,8 @@ Getting this wrong forces a painful refactor later.
 On `run`, which returns `O` and so has no value to give for a held gate, the same
 condition is a typed failure, `GraphError.AwaitingApproval`, the eighth case
 (`BudgetCurrencyMismatch` is the seventh), carrying the same data as `Suspended`
-(see "Gate and suspension" in Open decisions). `Suspended` remains a success value on `runOrSuspend`.
+(see "Gate and suspension" in Open decisions). `Suspended` remains a success value
+on `runOrSuspend`.
 
 ## Checkpoint contract
 
