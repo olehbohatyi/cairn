@@ -1266,7 +1266,7 @@ Recorded at the code that would change, not just here.
     `gateState` 1.05. So the first evaluation of a gate in a run, which reads
     `gateState` and then writes `evaluateGate`, is two round trips and about 4 ms,
     and a replay of it is the one read, about 1 ms.
-  - Verified by `GateContract` (35 tests, run against both stores), the 12-fiber
+  - Verified by `GateContract` (38 tests, run against both stores), the 12-fiber
     mix test extended to every gate and lease operation (fails with `deadlock
     detected` when `evaluateGate` and `decideGate` are made to take a second run's
     lock), `NoneStoreGateSpec` (3) and `InMemoryLeaseSpec` (2, the expiry
@@ -1299,8 +1299,12 @@ Recorded at the code that would change, not just here.
     time, once the zombie has stopped. Recovery needing two deletes is odd and is
     stated here so nobody finds it by surprise.
   - Decided: `GraphError` gains `AwaitingApproval` (done), `ApprovalDenied` (done,
-    added after it) and `RunBusy(runId, holder, expiresAt)` (a caller retries it
-    later; raised only for gate-bearing graphs), in that order of arrival. A lease
+    added after it) and `RunBusy(runId, holder, expiresAt)` (the case exists; a
+    caller retries it later; raised only for gate-bearing graphs, which nothing
+    raises yet), in that order of arrival. `Renewal.Lost(current)` and
+    `StoreError.LeaseLost` are built and contract-tested on both stores, with the
+    holder named after a takeover and `None` after a delete or release; four
+    content mutations on it were each caught. A lease
     lost mid-run is `RunBusy` when `Renewal.Lost` names a current holder, and
     `StoreError.LeaseLost(runId)` when the lease row is gone (a delete) or could
     not be confirmed; the holder is read in the same transaction as the failed
