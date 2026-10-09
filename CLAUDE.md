@@ -1301,7 +1301,10 @@ Recorded at the code that would change, not just here.
   - Decided: `GraphError` gains `AwaitingApproval` (done), `ApprovalDenied` (done,
     added after it) and `RunBusy(runId, holder, expiresAt)` (the case exists; a
     caller retries it later; raised only for gate-bearing graphs, which nothing
-    raises yet), in that order of arrival. `Renewal.Lost(current)` and
+    raises yet), in that order of arrival. `StoreError.LeaseLost` carries a reason,
+    `Deleted` (the row was gone while the run held its token, which only a delete
+    causes) or `Unconfirmed` (a renewal was not confirmed in time), because an
+    operator acts differently on each. `Renewal.Lost(current)` and
     `StoreError.LeaseLost` are built and contract-tested on both stores, with the
     holder named after a takeover and `None` after a delete or release; four
     content mutations on it were each caught. A lease
@@ -1311,3 +1314,29 @@ Recorded at the code that would change, not just here.
     renewal, never by a probing claim. Defaults: lease 30 s, renewal every L/3, a
     random per-process holder id that is informational, all validated at
     construction.
+  - Built in step 3b (core, no store change): `GateDecisions.pending(runId)`
+    splits a run's pending rows into `live` (a `gate` line of the bound graph) and
+    `stale` (a position the bound graph lacks, such as after a rebind, or a key no
+    ordinary position encodes to); `GateDecisions.decide(runId, gate, decision,
+    by, reason)` refuses a position that is not a gate line of the bound graph, or
+    whose key and segments differ, as `NotAGate`, and an unbound run as
+    `RunNotBound`. That check is advisory, on what an operator typed: the
+    compare-and-swap on the gate row is the guard, and a rebind between the check
+    and the swap can let a decision land for a gate the new graph lacks, which is
+    harmless since nothing evaluates the row. `Path.decode` is partial and the
+    inverse of `encode` on ordinary keys only: a verdict key (an unescaped `~`)
+    and malformed text decode to nothing. `Interpreter.resume` decides, then runs
+    `runOrSuspend`: `Decided` runs; the same decision already made, by anyone
+    (the audit shows only the first decider), is a retried request and runs; the
+    opposite decision, a missing gate, a non-gate or an unbound run is
+    `Resumed.NotApplied` and runs nothing. A crash between the decision and the run
+    leaves a decided gate that a retry resumes (tested). The root input is not
+    stored, so the `RunId` must come from the input's identity. Verified by
+    `GateDecisionsSpec` (7), `ResumeSpec` (7), `PathEncodingSpec` (two new tests,
+    the round trip over all 1884 ordinary lists) and `LeaseLostSpec` (1), and by
+    six content mutations, each caught: `decide` skipping the fingerprint check,
+    skipping the key/segments check, `resume` running after an opposite decision,
+    not running after a same-decision retry, `pending` treating stale as live, and
+    `decode` splitting on an escaped slash. The fingerprint check is caught only by
+    the rebind test, since the key/segments check refuses the other fabricated
+    positions first.
