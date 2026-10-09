@@ -135,6 +135,15 @@ object GateSpec extends ZIOSpecDefault:
         resumed <- run(store, notRequired)
       yield assertTrue(held.isLeft, resumed == Right(2))
     },
+    test("a when that throws dies before any evaluation is stored, so the gate does not pass") {
+      for
+        store <- InMemoryStore.make
+        calls <- Ref.make(0)
+        exit <- run(store, gate(counted(calls), _ => sys.error("when failed"))).exit
+        state <- stored(store.gateState(runId, NodeId("g"), Attempt.first))
+        pending <- stored(store.pendingGates(runId))
+      yield assertTrue(exit.causeOption.exists(_.isDie), state.isEmpty, pending.isEmpty)
+    },
     test("an edit that now requires approval does not hold a gate already found unnecessary") {
       for
         store <- InMemoryStore.make

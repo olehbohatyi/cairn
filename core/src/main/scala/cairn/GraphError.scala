@@ -15,41 +15,39 @@ enum GraphError[+E]:
   /**
    * The checkpoint backend failed, or a committed value would not decode.
    *
-   * Fifth case, added when checkpointing landed. A store failure is genuinely not a node failure:
-   * the node may never have run, or may have run and succeeded. Collapsing it into `NodeFailed`
-   * would tell the caller something untrue.
+   * Added when checkpointing landed. A store failure is genuinely not a node failure: the node may
+   * never have run, or may have run and succeeded. Collapsing it into `NodeFailed` would tell the
+   * caller something untrue.
    */
   case StoreFailed(nodeId: NodeId, error: StoreError)
 
   /**
-   * A `Verify` node's `judge` did not answer within its configured `timeout`. Sixth case, added
-   * when `Verify` gained an optional `timeout` (Week 4). Distinct from `NodeFailed` because the
-   * judge's own effect never actually failed - it simply didn't finish - so there is no `E` value
-   * to carry.
+   * A `Verify` node's `judge` did not answer within its configured `timeout`. Added when `Verify`
+   * gained an optional `timeout` (Week 4). Distinct from `NodeFailed` because the judge's own
+   * effect never actually failed - it simply didn't finish - so there is no `E` value to carry.
    */
   case JudgeTimedOut(nodeId: NodeId, timeout: Duration)
 
   /**
    * A [[Budget]] check could not compare the run's spend to its ceiling because they are priced in
-   * different currencies (or the spend itself mixed currencies). Seventh case, added with the
-   * budget check. Not folded into `BudgetExceeded`, which would claim a ceiling was crossed when
-   * nothing was compared, and not a `NodeFailed`, since no node's effect failed. `nodeId` is the
-   * node whose check found it; `mismatch.a` is the spend's currency and `mismatch.b` the ceiling's.
+   * different currencies (or the spend itself mixed currencies). Added with the budget check. Not
+   * folded into `BudgetExceeded`, which would claim a ceiling was crossed when nothing was
+   * compared, and not a `NodeFailed`, since no node's effect failed. `nodeId` is the node whose
+   * check found it; `mismatch.a` is the spend's currency and `mismatch.b` the ceiling's.
    */
   case BudgetCurrencyMismatch(nodeId: NodeId, mismatch: CurrencyMismatch)
 
   /**
-   * `Interpreter.run` reached a gate it may not pass yet. Eighth case. It is the same condition
-   * `runOrSuspend` reports as a success value, `Left(Suspended)`; `run` returns `O` and has no
-   * value to give, so here it is a typed failure carrying the same data. Not a store failure and
-   * not a node failure: nothing failed.
+   * `Interpreter.run` reached a gate it may not pass yet. Added with the gate interpreter. It is
+   * the same condition `runOrSuspend` reports as a success value, `Left(Suspended)`; `run` returns
+   * `O` and has no value to give, so here it is a typed failure carrying the same data. Not a store
+   * failure and not a node failure: nothing failed.
    */
   case AwaitingApproval(suspended: Suspended)
 
   /**
-   * A gate was decided `Deny`. Tenth by the plan's numbering (`RunBusy`, the ninth, comes with the
-   * lease). Terminal: a caller stops on it, where it retries a busy run. `decidedBy` is whoever
-   * recorded the decision, not verified.
+   * A gate was decided `Deny`. Added after `AwaitingApproval`. Terminal: a caller stops on it,
+   * where it retries a busy run. `decidedBy` is whoever recorded the decision, not verified.
    */
   case ApprovalDenied(nodeId: NodeId, decidedBy: String, reason: Option[String])
 

@@ -97,17 +97,17 @@ enum GraphError[+E]:
   case BudgetCurrencyMismatch(nodeId: NodeId, mismatch: CurrencyMismatch)
 ```
 
-`BudgetCurrencyMismatch` is a seventh case, added with the budget check. It
+`BudgetCurrencyMismatch` was added with the budget check. It
 means a ceiling and the run's spend could not be compared because they are in
 different currencies (`mismatch.a` is the spend's, `mismatch.b` the ceiling's).
 Not folded into `BudgetExceeded`, which would claim a ceiling was crossed when
 nothing was compared, and not a `NodeFailed`, since no node's effect failed.
 
-`JudgeTimedOut` is a sixth case, added when `Verify` gained an optional
+`JudgeTimedOut` was added when `Verify` gained an optional
 `timeout`. Distinct from `NodeFailed` because the judge's own effect never
 actually failed — it simply didn't finish — so there is no `E` value to carry.
 
-`StoreFailed` is a fifth case, added when checkpointing landed. A backend
+`StoreFailed` was added when checkpointing landed. A backend
 failure is genuinely not a node failure — the node may never have run, or may
 have run and succeeded but failed to commit. Folding it into `NodeFailed`
 would tell the caller something untrue.
@@ -117,10 +117,10 @@ the pending approval, hence `Either[Suspended, O]` in the success channel.
 Getting this wrong forces a painful refactor later.
 
 On `run`, which returns `O` and so has no value to give for a held gate, the same
-condition is a typed failure, `GraphError.AwaitingApproval`, the eighth case
-(`BudgetCurrencyMismatch` is the seventh), carrying the same data as `Suspended`
-(see "Gate and suspension" in Open decisions). `Suspended` remains a success value
-on `runOrSuspend`.
+condition is a typed failure, `GraphError.AwaitingApproval`, added after
+`BudgetCurrencyMismatch`, carrying the same data as `Suspended` (see "Gate and
+suspension" in Open decisions). `Suspended` remains a success value on
+`runOrSuspend`.
 
 ## Checkpoint contract
 
@@ -1238,10 +1238,18 @@ Recorded at the code that would change, not just here.
     takeover 643 / 357, claim / delete 3915 / 1085, renew / delete 861
     delete-first / 4139. Removing either lock alone fails the contract's
     evaluate-versus-decide test, 3 of 3 runs each.
-  - What the zeros bound. 0 in 5000 with both orders occurring is about 0.06% at
-    95% (rule of three); 0 in 1000, the two lease-expiry pairs, is about 0.3%. A
-    bound holds for an anomaly that needs either order only as far as the smaller
-    order's own sample allows, which here is 1030 (decide / delete) at the least.
+  - What the zeros bound. Rule of three, 3 divided by the sample of the smaller
+    order, since an anomaly that needs that order can only have been seen there.
+    Unlocked, 1 to 8 ms jitter: decide / decide 3 / 2463 = 0.12%; claim / claim
+    over a free run 3 / 2467 = 0.12%, over an expired lease 3 / 479 = 0.63%;
+    evaluate / evaluate 3 / 2479 = 0.12%; renew / takeover 3 / 359 = 0.84%;
+    decide / delete 3 / 1030 = 0.29%; evaluate / delete 3 / 1259 = 0.24%; claim /
+    delete 3 / 981 = 0.31%; renew / delete 3 / 758 = 0.40%; decide / claim has no
+    order, 3 / 5000 = 0.06%. Locked: decide / decide 3 / 2445 = 0.12%; decide /
+    delete 3 / 2467 = 0.12%; claim / claim 3 / 2442 = 0.12%, over an expired lease
+    3 / 494 = 0.61%; evaluate / delete 3 / 2445 = 0.12%; evaluate / evaluate 3 /
+    2472 = 0.12%; evaluate / decide 3 / 2485 = 0.12%; renew / takeover 3 / 357 =
+    0.84%; claim / delete 3 / 1085 = 0.28%; renew / delete 3 / 861 = 0.35%.
     Evaluate / delete has no anomaly a final state can show: a gate row after a
     delete is a valid orphan only if the evaluation came second, so its checks are
     on the pre-existing row and the checkpoint. `claimRun`, `renewRun` and
@@ -1255,25 +1263,31 @@ Recorded at the code that would change, not just here.
     7 trials of 300 calls: `claimRun` 2.08 ms (1.94 to 2.51), `renewRun` 1.04
     (0.94 to 1.16), `releaseRun` of a token that matches nothing 0.87,
     `evaluateGate` 2.93 (2.64 to 3.26), `decideGate` 3.79 (3.64 to 4.36),
-    `gateState` 1.05.
+    `gateState` 1.05. So the first evaluation of a gate in a run, which reads
+    `gateState` and then writes `evaluateGate`, is two round trips and about 4 ms,
+    and a replay of it is the one read, about 1 ms.
   - Verified by `GateContract` (35 tests, run against both stores), the 12-fiber
     mix test extended to every gate and lease operation (fails with `deadlock
     detected` when `evaluateGate` and `decideGate` are made to take a second run's
     lock), `NoneStoreGateSpec` (3) and `InMemoryLeaseSpec` (2, the expiry
     boundary under `TestClock`). Content mutations beyond the locks: 29 runs, 27
     caught, one uncatchable by construction and one invalid mutation, replaced.
-    Per store: evaluate overwriting on a second call, decide updating a decided
-    row, decide writing no audit row, a stale decide writing one, `delete`
-    removing the audit, keeping gate state and keeping the lease, claim never
-    taking over an expired lease and always taking over, renew ignoring the
-    token, release ignoring the token, the token resetting on `delete`, two
-    claims getting one token, and the expiry comparison off by one. The
-    uncatchable one is Postgres's `<` for `<=`: a real clock cannot land on the
-    boundary, so it rests on the SQL text, and its in-memory twin is caught only
-    by `InMemoryLeaseSpec` (the contract passes). The invalid one was a first
-    Postgres token reset, `max(token) + 1` over every row, which kept increasing
-    whenever another run held a lease, so it was not a reset; the faithful
-    version, a per-run counter, is caught by two tests. The `Gate` case for
+    The same 14 mutations ran once on `PostgresStore` (against
+    `PostgresContractSpec`) and once on `InMemoryStore` (against
+    `InMemoryContractSpec` and `InMemoryLeaseSpec`), 28 runs, plus one redo on
+    Postgres: evaluate overwriting on a second call; decide updating a decided
+    row; decide writing no audit row; a stale decide writing one; `delete`
+    removing the audit; `delete` keeping gate state; `delete` keeping the lease;
+    claim never taking over an expired lease; claim always taking over; the
+    expiry comparison off by one; renew ignoring the token; release ignoring the
+    token; the token resetting on `delete`; two claims getting one token. All 14
+    were caught in memory; on Postgres 12 were caught outright and two were not:
+    the expiry comparison, `<` for `<=`, which is uncatchable by construction (a
+    real clock cannot land on the boundary, so it rests on the SQL text, while
+    its in-memory twin is caught only by `InMemoryLeaseSpec`, the contract
+    passing), and the first token reset, `max(token) + 1` over every row, which
+    kept increasing whenever another run held a lease, so it was not a reset. The
+    redo, a per-run counter, is caught by two tests. The `Gate` case for
     `PositionDriftSpec` is a step (c) dependency, with the fingerprint's `gate`
     line already pinned.
   - Tokens have gaps: `nextval` fires inside the claim's `INSERT` even when the
@@ -1284,11 +1298,12 @@ Recorded at the code that would change, not just here.
     refused with `BindingMissing`, and the remedy is to delete the run a second
     time, once the zombie has stopped. Recovery needing two deletes is odd and is
     stated here so nobody finds it by surprise.
-  - Decided: `GraphError.AwaitingApproval` is the eighth case, `RunBusy(runId,
-    holder, expiresAt)` the ninth (a caller retries it later; raised only for
-    gate-bearing graphs) and `ApprovalDenied` the tenth (a caller stops on it).
-    A lease lost mid-run is `RunBusy` when `Renewal.Lost` names a current holder,
-    and `StoreError.LeaseLost(runId)` when the lease row is gone (a delete); the
-    holder is read in the same transaction as the failed renewal, never by a
-    probing claim. Defaults: lease 30 s, renewal every L/3, a random per-process
-    holder id that is informational, all validated at construction.
+  - Decided: `GraphError` gains `AwaitingApproval` (done), `ApprovalDenied` (done,
+    added after it) and `RunBusy(runId, holder, expiresAt)` (a caller retries it
+    later; raised only for gate-bearing graphs), in that order of arrival. A lease
+    lost mid-run is `RunBusy` when `Renewal.Lost` names a current holder, and
+    `StoreError.LeaseLost(runId)` when the lease row is gone (a delete) or could
+    not be confirmed; the holder is read in the same transaction as the failed
+    renewal, never by a probing claim. Defaults: lease 30 s, renewal every L/3, a
+    random per-process holder id that is informational, all validated at
+    construction.
