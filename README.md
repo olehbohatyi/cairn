@@ -141,6 +141,14 @@ suite runs in milliseconds, costs nothing, and is deterministic.
 | `cairn-store-postgres` | Postgres over JDBC | the default |
 | `cairn-store-dbos` | [DBOS](https://github.com/dbos-inc) via `dbos4s` | teams already running DBOS |
 
+**Connections.** `cairn-store-postgres` opens two pools per store: the main one
+(`maxPoolSize`, default 10) and a lease pool for the run-lease heartbeat
+(`leasePoolSize`, default 4, one connection kept idle). A process therefore holds up to
+`maxPoolSize + leasePoolSize` connections, 14 by default, where earlier builds held
+`maxPoolSize`, and a fleet's total grows by `leasePoolSize` per process. Recompute it against the
+server's `max_connections`. Size `leasePoolSize` to the number of gate-bearing runs one process
+executes at once; a heartbeat that cannot get a connection in time stops its run as a lost lease.
+
 `CheckpointStore` is a twenty-method trait — `get`/`commit`/`list`/`delete` for
 checkpoints, `recordAttempt`/`listAttempts` for the audit trail of what a failed
 attempt cost, `costs` for what a budget sums, `bindRun`/`runBinding` for the

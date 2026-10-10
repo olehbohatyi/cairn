@@ -1390,9 +1390,27 @@ Recorded at the code that would change, not just here.
     commit once after its lease expired, before its fence fiber runs. An
     interrupted in-flight node is re-run, and billed again, by the next holder;
     the tokens are paid either way. Idempotency keys are a mitigation only for
-    callers who pass them through; nothing in cairn forces them to. A 500 ms lease
-    is within scheduling noise on the machine used here (a healthy run
-    false-stopped in 1 of 7 trials, below), which is why the default is 30 s.
+    callers who pass them through; nothing in cairn forces them to. The 30 s
+    default is an inference, not a measurement: the stall measurement used a 500
+    ms lease with the same ratios (renewal at a third, margin at a sixth), and
+    even there a healthy run was stopped in 1 of 14 trials across the two
+    corrected runs (2 of 7 in the discarded one), so a short lease is within
+    scheduling noise on the machine used. The ratios scale; nothing was run at 30
+    s.
+  - What an overlap can and cannot do. Checkpoint writes do not carry the lease
+    token, so a stale holder's writes are not rejected as stale; they are stopped
+    only by write-once. Whichever holder commits a node first wins, the other's
+    commit fails with `AlreadyCommitted`, and that run abandons without running
+    anything after the contested node (`OverlapSpec` races two holders of one run
+    and checks all of that, and fails if the loser carries on with its own value).
+    So an overlap cannot corrupt what is stored: a gate evaluation is write-once
+    and a decision is a compare-and-swap too. What it can do is run a node's
+    external effect twice and bill it twice, for the nodes both holders reached
+    before one of them committed: the known open window, with the idempotency key
+    as its only mitigation, and a real hazard for any node with a side effect. The
+    stall measurement bounds how long an overlap lasts (112 ms at most for a 200
+    ms uninterruptible node, with a 500 ms lease); it does not make an overlap
+    impossible.
   - The lease pool. Claim, renew and release use their own connection pool
     (`PostgresConfig.leasePoolSize`, default 4, refused below 1, one idle
     connection kept), so node commits queueing on a busy main pool cannot starve a
@@ -1403,9 +1421,12 @@ Recorded at the code that would change, not just here.
     stop. Proved by holding every main connection hostage on an advisory lock,
     waiting on the database until two backends are queued, showing a plain read
     cannot get a connection, and requiring claim, renew and release to complete.
-    Every store now opens two pools, which matters against a server's connection
-    limit: the migration-race test (eight stores at once) hit `too many clients
-    already` until it used small pools.
+    Operating note: every store now opens two pools, so a process holds up to
+    `maxPoolSize + leasePoolSize` connections (default 10 + 4 = 14) where it held
+    `maxPoolSize` before, and a fleet's total grows by that much per process;
+    against a server's `max_connections` that is the number to recompute. This is
+    what caused `too many clients already` in the tests: the migration-race test
+    (eight stores at once) hit it until it used small pools.
   - `renewRun` is an `UPDATE` in autocommit on the lease connection, with the
     follow-up read of the current holder on the same connection when it matches
     nothing. A transaction around it tripled the cost, 1.04 to 2.81 ms, and bought
@@ -1434,28 +1455,40 @@ Recorded at the code that would change, not just here.
     `GraphMismatch(FormatChanged)` until the run is rebound, consistent with the
     guard's policy for any stored text of another version.
   - Verified. Counts, from the last reported figure to now: core 63 to 68
-    (`RunLeaseSpec` 5); storeMemory 107 to 132 (`LeaseRunSpec` 22, `ResumeSpec` 7
-    to 9, `GateDecisionsSpec` 7 to 8); storePostgres 221 to 227
-    (`PostgresLeasePoolSpec` 4, and the contract's takeover-then-release test on
-    each store, 2). Twenty-eight content mutations, each caught. Against
-    `LeaseRunSpec` and `ResumeSpec` (23): lease not taken; a gate-free graph
-    leased; lease never released; released only on success; heartbeat never
-    renewing; `Lost` ignored with a holder; `Lost` ignored with none; fence
-    removed; fence at the lease and not lease minus margin; fence stamping the
-    reply and not the send; no one-in-flight rule; one failure stopping the run;
-    three needed; release before the heartbeat stops; cadence stretched by slow
-    renewals; the heartbeat started before bind; `DecidedButBusy` turned back into
-    a failure; the claim moved back outside the acquire; release called when the
-    claim found `Busy`; the tick waiting on the renewal (no timeout on the join);
-    a no-answer renewal resetting the failure count; `DecidedButBusy` always
-    saying nothing ran; always saying something may have. Against
-    `PostgresLeasePoolSpec` (5): claim, renew and release each routed to the main
-    pool; the pool size not validated; the heartbeat never renewing, against real
-    Postgres. Bugs the tests found while building: the heartbeat's daemons were
-    forked inside the uninterruptible acquire and so could not be interrupted;
-    `timeout` inside the release phase; two tests whose timelines I had computed
-    with the wrong renewal interval (`RunLease.of` defaults it to a third of the
-    lease).
+    (`RunLeaseSpec` 5); storeMemory 107 to 133 (`LeaseRunSpec` 22, `ResumeSpec` 7
+    to 9, `GateDecisionsSpec` 7 to 8, `OverlapSpec` 1); storePostgres 221 to 227
+    (`PostgresLeasePoolSpec` 4, and the contract's takeover-then-release test,
+    which `storePostgres` runs once against each store, so a contract test adds 2
+    there and nothing in storeMemory; the 3b `Gone` fix added the same one).
+    Thirty-one content mutations, each caught. Against `LeaseRunSpec` and
+    `ResumeSpec` (25): lease not taken; a gate-free graph leased; lease never
+    released; released only on success; heartbeat never renewing; `Lost` ignored
+    with a holder; `Lost` ignored with none; fence removed; fence at the lease and
+    not lease minus margin; fence stamping the reply and not the send; no
+    one-in-flight rule; one failure stopping the run; three needed; release before
+    the heartbeat stops; cadence stretched by slow renewals; the heartbeat started
+    before bind; `DecidedButBusy` turned back into a failure; the claim moved back
+    outside the acquire; release called when the claim found `Busy`; the tick
+    waiting on the renewal (no timeout on the join); a no-answer renewal resetting
+    the failure count; `DecidedButBusy` always saying nothing ran; always saying
+    something may have; the heartbeat not stopped at the end; the run waiting for
+    the heartbeat's verdict after the body ends. Against `PostgresLeasePoolSpec`
+    (5): claim, renew and release each routed to the main pool; the pool size not
+    validated; the heartbeat never renewing, against real Postgres. Against
+    `OverlapSpec` (1): the loser carrying on with its own value after losing the
+    commit. Standing of one test: the late-renewal test ("a renewal still in
+    flight when the run ends cannot turn the finished run into a failure") was
+    added without a mutation and now fails under two, not stopping the heartbeat
+    and making the run wait for the heartbeat's verdict. The first is the
+    discriminating one and is caught only through its `renewals == 1` assertion,
+    shared with the "no renewal is sent once the run has ended" test; the second
+    breaks 17 tests by hanging, so it attributes nothing. Its first assertion,
+    that the run returns `Right`, is structural (the heartbeat's signal is only
+    read while the body runs) and no mutation I could write fails it alone. Bugs
+    the tests found while building: the heartbeat's daemons were forked inside the
+    uninterruptible acquire and so could not be interrupted; `timeout` inside the
+    release phase; two tests whose timelines I had computed with the wrong renewal
+    interval (`RunLease.of` defaults it to a third of the lease).
   - Test flakiness found and fixed. Before the fixes 4 of 9 full runs of the
     Postgres suite failed with one test each: `too many clients already` (the
     second pool), the driver's SSL probe ("An error occurred while setting up the
@@ -1465,30 +1498,41 @@ Recorded at the code that would change, not just here.
     after the `renewRun` change). Nine clean runs only bound the rate at about a
     third at 95%, so this is watched and not closed.
   - Stall measurement (step 4). Predictions were written before the run and are
-    unchanged; the setup and the criterion are as written. Real Postgres, 7 trials
-    per row after two discarded warm-ups. A first run was discarded: its claimer
-    could start before the holder's claim on a cold trial and record a takeover at
-    t=0 (an overlap of 1207 ms, longer than the run), and its blocking node never
-    started, because each node also commits (about 3 ms) so the interrupt landed
-    first. The harness was fixed (the claimer starts after the holder's first
-    node; the blocking node starts earlier; overlap is the claimer's acquire to
-    the holder's return) and rerun. Results against the predictions. A late write:
-    overlap 0 in every row (met); no stop at N=100 ms (7 of 7 finished), a stop in
-    7 of 7 at N=167 ms and every larger N (met: the call also takes about 3 ms, so
-    167 is already past the interval); a takeover once N exceeds about 333 ms:
-    MISSED, 0 of 7 before the holder stopped at 333, 500 and 1000 ms, because the
-    fence stops the holder at about 430 ms and it releases before the lease
-    expires at 500 ms, so a claimer only ever got the lease after the holder had
-    stopped. The prediction confused the lease expiring with someone taking it
-    while the holder runs. A late response: the same stops from N=167 ms up, never
-    a takeover before the stop in any row (met). A hung `renewRun`: overlap 0 and
-    exactly one renewal sent (met); the stop at 417 ms: MISSED by 16 to 21 ms, at
-    a median of 433 and 438 ms in two runs, not exactly 417 (my clock starts
-    before the bind, about 5 ms, and the stop time includes the release phase). A
-    node that blocks uninterruptibly for 200 ms from about 370 ms: the run
-    returned at a median of 626 ms, since the interrupt waited for the node; the
-    claimer took the lease before the holder stopped in 7 of 7; the largest
-    overlap was 112 ms against up to about 117 predicted, inside the criterion of
-    83 + 200 + 20 = 303 ms (met). Not predicted: with a healthy store the run was
-    stopped as `Unconfirmed` in 1 of 7 trials in the final run, the sign of the
-    500 ms lease being too short here.
+    unchanged; the setup and the criterion are as written. Trees: the discarded
+    first run was at `0e9c9cb` (`renewRun` inside a transaction); the final runs
+    were on the main code of `d649c77` (`0e9c9cb` plus `renewRun` in autocommit;
+    the runs preceded that commit and used the same uncommitted code, and
+    `d649c77` changed nothing else in `main`). The harness, the raw output lines
+    of every run and the mutation scripts are in `measurements/`, outside the sbt
+    source paths. Real Postgres, 7 trials per row after two discarded warm-ups. A
+    first run was discarded: its claimer could start before the holder's claim on
+    a cold trial and record a takeover at t=0 (an overlap of 1207 ms, longer than
+    the run), and its blocking node never started, because each node also commits
+    (about 3 ms) so the interrupt landed first. The harness was fixed (the claimer
+    starts after the holder's first node; the blocking node starts earlier;
+    overlap is the claimer's acquire to the holder's return) and rerun. Results
+    against the predictions. A late write: overlap 0 in every row (met); no stop
+    at N=100 ms (7 of 7 finished), a stop in 7 of 7 at N=167 ms and every larger N
+    (met: the call also takes about 3 ms, so 167 is already past the interval); a
+    takeover once N exceeds about 333 ms: MISSED, 0 of 7 before the holder stopped
+    at 333, 500 and 1000 ms, because the fence stops the holder at about 430 ms
+    and it releases before the lease expires at 500 ms, so a claimer only ever got
+    the lease after the holder had stopped. The prediction confused the lease
+    expiring with someone taking it while the holder runs. A late response: the
+    same stops from N=167 ms up, never a takeover before the stop in any row
+    (met). A hung `renewRun`: overlap 0 and exactly one renewal sent (met); the
+    stop at 417 ms: MISSED by 16 to 21 ms, at a median of 433 and 438 ms in two
+    runs, not exactly 417 (my clock starts before the bind, about 5 ms, and the
+    stop time includes the release phase). A node that blocks uninterruptibly for
+    200 ms from about 370 ms: the run returned at a median of 626 ms, since the
+    interrupt waited for the node; the claimer took the lease before the holder
+    stopped in 7 of 7; the largest overlap was 112 ms against up to about 117
+    predicted, inside the criterion of 83 + 200 + 20 = 303 ms (met). Not
+    predicted: with a healthy store the run was stopped as `Unconfirmed` in 1 of 7
+    trials in the first corrected run and in 0 of 7 in the rerun of the
+    reconstructed harness, the sign of the 500 ms lease being at the edge of what
+    this machine's scheduling allows. The reconstructed harness was rerun against
+    the current code and gave the same pattern
+    (`measurements/results/stall-rerun-of-reconstructed-harness.txt`): the
+    blocking-node row overlapped by up to 106 ms, the hung run stopped at a median
+    of 435 ms, `renewRun` cost 1.09 ms.
