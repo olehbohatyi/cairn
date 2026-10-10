@@ -29,7 +29,8 @@ final class ControlledStore(
     val releases: Ref[Int],
     val hangRelease: Ref[Boolean],
     val afterClaim: Ref[UIO[Unit]],
-    val renewTimes: Ref[Chunk[Long]]
+    val renewTimes: Ref[Chunk[Long]],
+    val failDecide: Ref[Boolean]
 ) extends CheckpointStore:
   def get(r: RunId, n: NodeId, a: Attempt) = underlying.get(r, n, a)
   def commit(c: Checkpoint) = underlying.commit(c)
@@ -57,7 +58,11 @@ final class ControlledStore(
       by: String,
       why: Option[String],
       at: Instant
-  ) = underlying.decideGate(r, g, a, d, by, why, at)
+  ) =
+    failDecide.get.flatMap(fail =>
+      if fail then ZIO.fail(StoreError.Backend("decide failed"))
+      else underlying.decideGate(r, g, a, d, by, why, at)
+    )
   def gateDecisions(r: RunId) = underlying.gateDecisions(r)
 
   def claimRun(r: RunId, holder: String, lease: Duration) =
@@ -100,4 +105,16 @@ object ControlledStore:
       hang <- Ref.make(false)
       hook <- Ref.make[UIO[Unit]](ZIO.unit)
       times <- Ref.make(Chunk.empty[Long])
-    yield new ControlledStore(inner, s, fallback, claims, renewals, releases, hang, hook, times)
+      failDecide <- Ref.make(false)
+    yield new ControlledStore(
+      inner,
+      s,
+      fallback,
+      claims,
+      renewals,
+      releases,
+      hang,
+      hook,
+      times,
+      failDecide
+    )

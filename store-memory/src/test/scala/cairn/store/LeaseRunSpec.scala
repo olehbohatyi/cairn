@@ -233,7 +233,8 @@ object LeaseRunSpec extends ZIOSpecDefault:
         releases <- store.releases.get
       yield assertTrue(
         result.left.exists {
-          case GraphError.RunBusy(`runId`, "other-pod", _) => true
+          // the lease was already held at the claim: this call ran nothing
+          case GraphError.RunBusy(`runId`, "other-pod", _, false) => true
           case _ => false
         },
         ran == 0,
@@ -269,7 +270,8 @@ object LeaseRunSpec extends ZIOSpecDefault:
         wasInterrupted <- interrupted.get
       yield assertTrue(
         result.left.exists {
-          case GraphError.RunBusy(`runId`, "pod-x", _) => true
+          // it had taken the lease and lost it mid-run: nodes may have run
+          case GraphError.RunBusy(`runId`, "pod-x", _, true) => true
           case _ => false
         },
         wasInterrupted

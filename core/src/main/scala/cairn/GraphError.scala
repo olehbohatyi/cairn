@@ -52,12 +52,21 @@ enum GraphError[+E]:
   case ApprovalDenied(nodeId: NodeId, decidedBy: String, reason: Option[String])
 
   /**
-   * Another process holds the run's lease: a resume that found it held, or a run that lost it to a
-   * takeover while it executed. Added after `ApprovalDenied`. A caller retries later, unlike a
-   * denial: the same decision sent again is idempotent. Raised only for graphs that have a gate.
-   * `holder` is informational, a name and not an identity; only the lease token is liveness.
+   * Another process holds the run's lease. Added after `ApprovalDenied`. A caller retries later,
+   * unlike a denial: the same decision sent again is idempotent. Raised only for graphs that have a
+   * gate. `holder` is informational, a name and not an identity; only the lease token is liveness.
+   *
+   * It has two origins, told apart by `mayHavePartlyRun`. False: the lease was already held at the
+   * claim, so this call ran nothing. True: this call took the lease and then lost it to a takeover
+   * while it executed, so nodes may have run (their checkpoints are committed, and the next holder
+   * replays them) and a node that was in flight is run again, and billed again, by that holder.
    */
-  case RunBusy(runId: RunId, holder: String, expiresAt: java.time.Instant)
+  case RunBusy(
+      runId: RunId,
+      holder: String,
+      expiresAt: java.time.Instant,
+      mayHavePartlyRun: Boolean
+  )
 
 /**
  * `micros` is a millionth of one unit of `currency` - a micro-dollar for `"USD"`, a micro-euro for

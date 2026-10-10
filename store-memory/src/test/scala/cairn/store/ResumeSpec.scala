@@ -61,10 +61,11 @@ object ResumeSpec extends ZIOSpecDefault:
         after <- Ref.make(0)
         g = graph(before, after)
         gate <- firstGate(store, g)
-        result <- resume(store, g, gate, Decision.Deny, by = "bo").either
+        result <- resume(store, g, gate, Decision.Deny, by = "bo")
         post <- after.get
       yield assertTrue(
-        result == Left(GraphError.ApprovalDenied(NodeId("g"), "bo", None)),
+        // after a recorded denial the run's failure is a value, so it cannot read as a refusal
+        result == Resumed.DecidedButFailed(GraphError.ApprovalDenied(NodeId("g"), "bo", None)),
         post == 0
       )
     },
@@ -212,6 +213,56 @@ object ResumeSpec extends ZIOSpecDefault:
             state.map(_.status) == Some(GateStatus.Granted)
           )
         case other => assertNever(s"expected DecidedButBusy, got $other")
+    },
+    test("a failure after the decision is recorded comes back as a value, and the decision stands") {
+      for
+        store <- InMemoryStore.make
+        before <- Ref.make(0)
+        failing = Node.Effect[Any, String, Int, Int](
+          NodeId("post"),
+          _ => ZIO.fail("boom"),
+          intSchema
+        )
+        g: Graph = Node.Seq(NodeId("s"), gated("g", counted("pre", before)), failing)
+        gate <- firstGate(store, g)
+        result <- resume(store, g, gate, Decision.Grant)
+        state <- store.gateState(runId, gate.key, gate.attempt)
+        // the same call again proceeds from the checkpoints and fails the same way
+        again <- resume(store, g, gate, Decision.Grant)
+        pre <- before.get
+      yield assertTrue(
+        result == Resumed.DecidedButFailed(GraphError.NodeFailed(NodeId("post"), "boom")),
+        state.map(_.status) == Some(GateStatus.Granted),
+        again == result,
+        pre == 1
+      )
+    },
+    test(
+      "a failure of the decision step itself stays in the error channel: it may not be recorded"
+    ) {
+      for
+        store <- ControlledStore.make()
+        before <- Ref.make(0)
+        after <- Ref.make(0)
+        g = graph(before, after)
+        gate <- firstGate(store, g)
+        _ <- store.failDecide.set(true)
+        failed <- resume(store, g, gate, Decision.Grant).either
+        state <- store.gateState(runId, gate.key, gate.attempt)
+        // a retry of the same call, once the store is back, decides and runs
+        _ <- store.failDecide.set(false)
+        retried <- resume(store, g, gate, Decision.Grant)
+        post <- after.get
+      yield assertTrue(
+        failed.left.exists {
+          case GraphError.StoreFailed(_, _: StoreError.Backend) => true
+          case _ => false
+        },
+        // here it was not recorded; the channel does not say which, only that it may not be
+        state.map(_.status) == Some(GateStatus.Pending),
+        retried == Resumed.Ran(Right(3)),
+        post == 1
+      )
     },
     test("after the grant the run can hold again at the next gate") {
       for

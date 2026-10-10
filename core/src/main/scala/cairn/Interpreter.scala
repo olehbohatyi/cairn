@@ -54,15 +54,7 @@ object Interpreter:
       input: I,
       runId: RunId
   ): ZIO[R & CheckpointStore, GraphError[E], Either[Suspended, O]] =
-    runOrSuspendWith(node, input, runId, ZIO.unit)
-
-  private def runOrSuspendWith[R, E, I, O](
-      node: Node[R, E, I, O],
-      input: I,
-      runId: RunId,
-      onClaimed: UIO[Unit]
-  ): ZIO[R & CheckpointStore, GraphError[E], Either[Suspended, O]] =
-    runOutcomeWith(node, input, runId, onClaimed).map {
+    runOutcome(node, input, runId).map {
       case Outcome.Done(value) => Right(value)
       case Outcome.Held(at) =>
         Left(
@@ -74,13 +66,22 @@ object Interpreter:
     }
 
   /**
-   * Records a decision for `gate` and runs the graph again, under the same `RunId`. A decision
-   * already made the same way is a retried request and proceeds, whoever made the first (the audit
-   * shows only that first one). The opposite decision, a gate that is not there, or an unbound run
-   * runs nothing and says why. The root `input` is not stored: a different input under the same
-   * `RunId` is ignored for every node already committed, so the `RunId` must come from the input's
-   * identity. A crash between the decision and the run leaves a decided gate and no run, which a
-   * retry of the same call resumes.
+   * Records a decision for `gate` and runs the graph again, under the same `RunId`.
+   *
+   * The error channel means one thing: the decision step itself failed (the store could not be read
+   * or written), so the decision MAY OR MAY NOT be recorded. Retrying the same call is safe either
+   * way: a recorded decision is recognised and the run proceeds, an unrecorded one is made. Never
+   * answer a failure here with the opposite decision.
+   *
+   * Everything after a recorded decision is a value, so the caller can tell the decision stands:
+   * `Ran`, `DecidedButBusy` (another process holds the run's lease) and `DecidedButFailed` (the run
+   * failed after the decision, with `ApprovalDenied` among the failures if the decision was a
+   * denial). A decision already made the same way is a retried request and proceeds, whoever made
+   * the first (the audit shows only that one). The opposite decision, a gate that is not there, or
+   * an unbound run runs nothing and says why (`NotApplied`). The root `input` is not stored: a
+   * different input under the same `RunId` is ignored for every node already committed, so the
+   * `RunId` must come from the input's identity. A crash between the decision and the run leaves a
+   * decided gate and no run, which a retry of the same call resumes.
    */
   def resume[R, E, I, O](
       node: Node[R, E, I, O],
@@ -90,7 +91,7 @@ object Interpreter:
       decision: Decision,
       decidedBy: String,
       reason: Option[String]
-  ): ZIO[R & CheckpointStore, GraphError[E], Resumed[O]] =
+  ): ZIO[R & CheckpointStore, GraphError[Nothing], Resumed[E, O]] =
     def sameDecision(status: GateStatus): Boolean = (status, decision) match
       case (GateStatus.Granted, Decision.Grant) => true
       case (GateStatus.Denied, Decision.Deny) => true
@@ -99,31 +100,23 @@ object Interpreter:
       .decide(runId, gate, decision, decidedBy, reason)
       .mapError(GraphError.StoreFailed(node.id, _))
       .flatMap {
-        case DecideResult.Decided => ranOrBusy(node, input, runId)
+        case DecideResult.Decided => afterDecision(node, input, runId)
         case DecideResult.AlreadyDecided(current) if sameDecision(current.status) =>
-          ranOrBusy(node, input, runId)
+          afterDecision(node, input, runId)
         case other => ZIO.succeed(Resumed.NotApplied(other))
       }
 
-  /**
-   * The run after a decision. If another process holds the run's lease, the decision is recorded
-   * and the caller is told so as a value, not as a failure: a failure here reads like a refusal,
-   * and a handler that retries a refusal with the opposite decision would be wrong. A `RunBusy` can
-   * come from the claim, before anything ran, or from a heartbeat that lost the lease to a takeover
-   * mid-run, after nodes did; `mayHavePartlyRun` says which, from whether this call's claim had
-   * succeeded.
-   */
-  private def ranOrBusy[R, E, I, O](
+  /** The run after a recorded decision: whatever happens is a value, never a failure. */
+  private def afterDecision[R, E, I, O](
       node: Node[R, E, I, O],
       input: I,
       runId: RunId
-  ): ZIO[R & CheckpointStore, GraphError[E], Resumed[O]] =
-    Ref.make(false).flatMap { claimed =>
-      runOrSuspendWith(node, input, runId, claimed.set(true))
-        .map(Resumed.Ran(_))
-        .catchSome { case GraphError.RunBusy(_, holder, expiresAt) =>
-          claimed.get.map(Resumed.DecidedButBusy(holder, expiresAt, _))
-        }
+  ): URIO[R & CheckpointStore, Resumed[E, O]] =
+    runOrSuspend(node, input, runId).either.map {
+      case Right(result) => Resumed.Ran(result)
+      case Left(GraphError.RunBusy(_, holder, expiresAt, partly)) =>
+        Resumed.DecidedButBusy(holder, expiresAt, partly)
+      case Left(other) => Resumed.DecidedButFailed(other)
     }
 
   private[cairn] def runOutcome[R, E, I, O](
@@ -131,18 +124,8 @@ object Interpreter:
       input: I,
       runId: RunId
   ): ZIO[R & CheckpointStore, GraphError[E], Outcome[O]] =
-    runOutcomeWith(node, input, runId, ZIO.unit)
-
-  private def runOutcomeWith[R, E, I, O](
-      node: Node[R, E, I, O],
-      input: I,
-      runId: RunId,
-      onClaimed: UIO[Unit]
-  ): ZIO[R & CheckpointStore, GraphError[E], Outcome[O]] =
     bind(node, runId) *>
-      RunLeasing.guard(node, runId, onClaimed)(
-        run(node, input, runId, Attempt.first, Path.root)
-      )
+      RunLeasing.guard(node, runId)(run(node, input, runId, Attempt.first, Path.root))
 
   /**
    * Binds the run to the graph before any node runs, so a graph that is not the run's own is

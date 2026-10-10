@@ -28,24 +28,23 @@ private[cairn] object RunLeasing:
    * The claim and the start of the heartbeat are one uninterruptible acquire, so an interrupt
    * cannot land between the store granting a lease and the run being able to release it, and the
    * release is guaranteed once the claim has succeeded. A claim that finds the lease held took
-   * nothing: it is modelled as `Left` and nothing is released for it. `onClaimed` runs once the
-   * lease is held, for the caller that must tell a claim-time `RunBusy` from a mid-run one.
+   * nothing: it is modelled as `Left` and nothing is released for it. A `RunBusy` from the claim
+   * says `mayHavePartlyRun = false`; one from the heartbeat, after the lease was held, says true.
    */
-  def guard[R, E, A](graph: Node[?, ?, ?, ?], runId: RunId, onClaimed: UIO[Unit] = ZIO.unit)(
+  def guard[R, E, A](graph: Node[?, ?, ?, ?], runId: RunId)(
       body: ZIO[R & CheckpointStore, GraphError[E], A]
   ): ZIO[R & CheckpointStore, GraphError[E], A] =
     if !hasGate(graph) then body
     else
-      ZIO.acquireReleaseWith(acquire(graph, runId, onClaimed))(relinquish(runId)) {
+      ZIO.acquireReleaseWith(acquire(graph, runId))(relinquish(runId)) {
         case Left(Claim.Busy(holder, expiresAt)) =>
-          ZIO.fail(GraphError.RunBusy(runId, holder, expiresAt))
+          ZIO.fail(GraphError.RunBusy(runId, holder, expiresAt, mayHavePartlyRun = false))
         case Right(held) => body.raceFirst(held.beat.failed)
       }
 
   private def acquire(
       graph: Node[?, ?, ?, ?],
-      runId: RunId,
-      onClaimed: UIO[Unit]
+      runId: RunId
   ): ZIO[CheckpointStore, GraphError[Nothing], Either[Claim.Busy, Held]] =
     for
       config <- RunLease.ref.get
@@ -58,10 +57,9 @@ private[cairn] object RunLeasing:
       held <- claim match
         case busy: Claim.Busy => ZIO.succeed(Left(busy))
         case Claim.Acquired(token) =>
-          onClaimed *>
-            Heartbeat
-              .start(store, runId, token, config, graph.id, sentAt)
-              .map(beat => Right(Held(token, beat, store, config)))
+          Heartbeat
+            .start(store, runId, token, config, graph.id, sentAt)
+            .map(beat => Right(Held(token, beat, store, config)))
     yield held
 
   private def relinquish(runId: RunId)(taken: Either[Claim.Busy, Held]): UIO[Unit] =
@@ -135,7 +133,7 @@ private[cairn] object RunLeasing:
                 case None => ZIO.unit
                 case Some(Right(Renewal.Renewed)) => confirmAt(sent) *> failures.set(0)
                 case Some(Right(Renewal.Lost(Some(holder)))) =>
-                  fire(GraphError.RunBusy(runId, holder.holder, holder.expiresAt))
+                  fire(GraphError.RunBusy(runId, holder.holder, holder.expiresAt, true))
                 case Some(Right(Renewal.Lost(None))) =>
                   fire(
                     GraphError
