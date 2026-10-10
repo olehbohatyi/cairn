@@ -5,6 +5,12 @@ import zio.*
 
 import java.time.Instant
 
+/** What `claimRun` does: delegate, never return, or return after a delay. */
+enum ClaimMode:
+  case Normal
+  case Hang
+  case Late(by: Duration)
+
 /** What a scripted `renewRun` does instead of delegating. */
 enum Renew:
   case Normal
@@ -30,7 +36,8 @@ final class ControlledStore(
     val hangRelease: Ref[Boolean],
     val afterClaim: Ref[UIO[Unit]],
     val renewTimes: Ref[Chunk[Long]],
-    val failDecide: Ref[Boolean]
+    val failDecide: Ref[Boolean],
+    val claimMode: Ref[ClaimMode]
 ) extends CheckpointStore:
   def get(r: RunId, n: NodeId, a: Attempt) = underlying.get(r, n, a)
   def commit(c: Checkpoint) = underlying.commit(c)
@@ -67,7 +74,13 @@ final class ControlledStore(
 
   def claimRun(r: RunId, holder: String, lease: Duration) =
     claims.update(_ + 1) *>
-      underlying.claimRun(r, holder, lease).tap(_ => afterClaim.get.flatten)
+      claimMode.get.flatMap {
+        case ClaimMode.Hang => ZIO.never
+        case ClaimMode.Late(by) =>
+          ZIO.sleep(by) *> underlying.claimRun(r, holder, lease)
+        case ClaimMode.Normal =>
+          underlying.claimRun(r, holder, lease).tap(_ => afterClaim.get.flatten)
+      }
 
   def releaseRun(r: RunId, token: Long) =
     releases.update(_ + 1) *>
@@ -106,6 +119,7 @@ object ControlledStore:
       hook <- Ref.make[UIO[Unit]](ZIO.unit)
       times <- Ref.make(Chunk.empty[Long])
       failDecide <- Ref.make(false)
+      claimMode <- Ref.make[ClaimMode](ClaimMode.Normal)
     yield new ControlledStore(
       inner,
       s,
@@ -116,5 +130,6 @@ object ControlledStore:
       hang,
       hook,
       times,
-      failDecide
+      failDecide,
+      claimMode
     )

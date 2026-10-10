@@ -48,5 +48,12 @@ object RunLeaseSpec extends ZIOSpecDefault:
     },
     test("a non-positive release timeout is refused") {
       assertTrue(RunLease.of(releaseTimeout = Some(Duration.Zero)).isLeft)
+    },
+    test("a non-positive claim timeout is refused, and the default is the renewal interval") {
+      assertTrue(
+        RunLease.of(claimTimeout = Some(Duration.Zero)).isLeft,
+        RunLease.of(claimTimeout = Some((-1).seconds)).isLeft,
+        RunLease.of().exists(_.claimTimeout == 10.seconds)
+      )
     }
   )

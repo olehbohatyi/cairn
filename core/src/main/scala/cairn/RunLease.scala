@@ -27,6 +27,7 @@ final case class RunLease private (
     renewEvery: Duration,
     margin: Duration,
     releaseTimeout: Duration,
+    claimTimeout: Duration,
     holder: String
 )
 
@@ -34,20 +35,23 @@ object RunLease:
 
   /**
    * Defaults: a lease of 30 s renewed every third of it, stopping a sixth before the deadline, with
-   * release bounded by the renewal interval. Rejects a non-positive lease, a blank holder, a
-   * renewal interval at or above half the lease, a non-positive margin, and a margin that leaves no
-   * room for two renewal rounds (`2 * renewEvery` must be less than `lease - margin`).
+   * release and the claim each bounded by the renewal interval. Rejects a non-positive lease, a
+   * blank holder, a renewal interval at or above half the lease, a non-positive margin, and a
+   * margin that leaves no room for two renewal rounds (`2 * renewEvery` must be less than
+   * `lease - margin`).
    */
   def of(
       lease: Duration = 30.seconds,
       holder: String = defaultHolder,
       renewEvery: Option[Duration] = None,
       margin: Option[Duration] = None,
-      releaseTimeout: Option[Duration] = None
+      releaseTimeout: Option[Duration] = None,
+      claimTimeout: Option[Duration] = None
   ): Either[String, RunLease] =
     val every = renewEvery.getOrElse(lease.dividedBy(3))
     val back = margin.getOrElse(lease.dividedBy(6))
     val release = releaseTimeout.getOrElse(every)
+    val claim = claimTimeout.getOrElse(every)
     if lease.isZero || lease.isNegative then Left("a lease must be positive")
     else if holder.isBlank then Left("a lease holder must not be blank")
     else if every.isZero || every.isNegative then Left("the renewal interval must be positive")
@@ -57,14 +61,15 @@ object RunLease:
     else if every.multipliedBy(2).compareTo(lease.minus(back)) >= 0 then
       Left("the margin leaves no room for two renewal rounds before the deadline")
     else if release.isZero || release.isNegative then Left("the release timeout must be positive")
-    else Right(new RunLease(lease, every, back, release, holder))
+    else if claim.isZero || claim.isNegative then Left("the claim timeout must be positive")
+    else Right(new RunLease(lease, every, back, release, claim, holder))
 
   /** A name for this process, random per start. Informational. */
   lazy val defaultHolder: String = s"cairn-${java.util.UUID.randomUUID()}"
 
   /** The default configuration; `of` with no arguments cannot fail. */
   lazy val default: RunLease =
-    new RunLease(30.seconds, 10.seconds, 5.seconds, 10.seconds, defaultHolder)
+    new RunLease(30.seconds, 10.seconds, 5.seconds, 10.seconds, 10.seconds, defaultHolder)
 
   /** Read-only configuration, set only through [[within]]; the same shape as `Budget.ref`. */
   private[cairn] val ref: FiberRef[RunLease] =

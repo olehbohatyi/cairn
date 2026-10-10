@@ -108,6 +108,56 @@ object PostgresLeasePoolSpec extends ZIOSpecDefault:
         )
       }
     },
+    test("a lease call to a stalled server fails inside the socket timeout instead of hanging") {
+      ZIO.scoped {
+        for
+          c <- ZIO.service[PostgreSQLContainer]
+          store <- PostgresStore
+            .layer(
+              PostgresTestSupport
+                .configFor(c)
+                .copy(leasePoolSize = 2, leaseSocketTimeoutSeconds = 1)
+            )
+            .build
+            .map(_.get[CheckpointStore])
+          run = RunId("stalled")
+          // a first claim, so a connection is open and the stall hits the query, not the connect
+          first <- stored(store.claimRun(run, "pod", 10.seconds))
+          id = c.containerId
+          docker = c.container.getDockerClient
+          _ <- ZIO.attemptBlocking(docker.pauseContainerCmd(id).exec())
+          started <- Clock.nanoTime
+          result <- stored(store.claimRun(RunId("stalled-2"), "pod", 10.seconds)).either
+            .timeout(10.seconds)
+          took <- Clock.nanoTime.map(t => (t - started) / 1000000L)
+          _ <- ZIO.attemptBlocking(docker.unpauseContainerCmd(id).exec())
+          // and the store works again once the server is back
+          after <- stored(store.claimRun(RunId("stalled-3"), "pod", 10.seconds)).retry(
+            Schedule.spaced(500.millis) && Schedule.recurs(20)
+          )
+        yield assertTrue(
+          first.isInstanceOf[Claim.Acquired],
+          // an answer, a failure, inside 10 s: not a hang
+          result.exists(_.isLeft),
+          took < 8000L,
+          after.isInstanceOf[Claim.Acquired]
+        )
+      }
+    },
+    test("a lease socket timeout of less than one second is refused when the store opens") {
+      ZIO.scoped {
+        for
+          c <- ZIO.service[PostgreSQLContainer]
+          result <- PostgresStore
+            .layer(PostgresTestSupport.configFor(c).copy(leaseSocketTimeoutSeconds = 0))
+            .build
+            .either
+        yield assertTrue(result.left.exists {
+          case StoreError.Backend(message) => message.contains("leaseSocketTimeoutSeconds")
+          case _ => false
+        })
+      }
+    },
     test("a gate-bearing run renews its lease against real Postgres, and frees it afterwards") {
       ZIO.scoped {
         for

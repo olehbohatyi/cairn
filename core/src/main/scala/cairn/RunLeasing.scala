@@ -51,9 +51,7 @@ private[cairn] object RunLeasing:
       store <- ZIO.service[CheckpointStore]
       // stamped before the claim is sent: the lease is at least this old when it starts
       sentAt <- Clock.nanoTime
-      claim <- store
-        .claimRun(runId, config.holder, config.lease)
-        .mapError(GraphError.StoreFailed(graph.id, _))
+      claim <- boundedClaim(store, runId, config).mapError(GraphError.StoreFailed(graph.id, _))
       held <- claim match
         case busy: Claim.Busy => ZIO.succeed(Left(busy))
         case Claim.Acquired(token) =>
@@ -61,6 +59,50 @@ private[cairn] object RunLeasing:
             .start(store, runId, token, config, graph.id, sentAt)
             .map(beat => Right(Held(token, beat, store, config)))
     yield held
+
+  /**
+   * The claim, waiting no longer than `claimTimeout`. It runs in the uninterruptible acquire, so
+   * without a bound a claim that hangs (a stalled server, a dropped connection with no socket
+   * timeout) would hang the run and everything above it, and could not be interrupted. The call
+   * itself runs in a daemon and cannot be cut short, so a claim that lands after the caller gave up
+   * took a lease nobody holds a token for: the daemon releases it, and if that release is lost the
+   * lease expires on its own. The timer is made interruptible, as in [[release]], so that a claim
+   * that answers in time cuts it short.
+   */
+  private def boundedClaim(
+      store: CheckpointStore,
+      runId: RunId,
+      config: RunLease
+  ): IO[StoreError, Claim] =
+    for
+      done <- Promise.make[StoreError, Claim]
+      _ <- store
+        .claimRun(runId, config.holder, config.lease)
+        .foldZIO(
+          error => done.fail(error).unit,
+          claim =>
+            done.succeed(claim).flatMap { first =>
+              claim match
+                case Claim.Acquired(token) if !first => release(store, runId, token, config)
+                case _ => ZIO.unit
+            }
+        )
+        .forkDaemon
+      timer <- ZIO
+        .interruptible(
+          ZIO.sleep(config.claimTimeout) *>
+            done
+              .fail(
+                StoreError.Backend(
+                  s"the lease claim did not return within ${config.claimTimeout.toMillis} ms"
+                )
+              )
+              .unit
+        )
+        .forkDaemon
+      claim <- done.await
+      _ <- timer.interruptFork
+    yield claim
 
   private def relinquish(runId: RunId)(taken: Either[Claim.Busy, Held]): UIO[Unit] =
     taken match

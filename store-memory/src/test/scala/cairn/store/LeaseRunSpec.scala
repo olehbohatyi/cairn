@@ -146,6 +146,54 @@ object LeaseRunSpec extends ZIOSpecDefault:
         ran <- calls.get
       yield assertTrue(acquired(after), ran == 0)
     },
+    test("a claim that never returns fails the run after the claim timeout, running nothing") {
+      for
+        store <- ControlledStore.make()
+        _ <- store.claimMode.set(ClaimMode.Hang)
+        calls <- Ref.make(0)
+        node = Node.Effect[Any, String, Int, Int](
+          NodeId("n"),
+          i => calls.update(_ + 1).as(i),
+          intSchema
+        )
+        fiber <- run(store, gate(node)).fork
+        _ <- advance(9.seconds)
+        early <- fiber.poll
+        _ <- advance(2.seconds)
+        result <- fiber.join.either
+        ran <- calls.get
+        released <- store.releases.get
+      yield assertTrue(
+        early.isEmpty,
+        result.left.exists {
+          case GraphError.StoreFailed(_, StoreError.Backend(message)) =>
+            message.contains("lease claim did not return")
+          case _ => false
+        },
+        ran == 0,
+        released == 0
+      )
+    },
+    test("a claim that lands after the timeout has its lease released, not left to expire") {
+      for
+        store <- ControlledStore.make()
+        _ <- store.claimMode.set(ClaimMode.Late(15.seconds))
+        calls <- Ref.make(0)
+        node = Node.Effect[Any, String, Int, Int](
+          NodeId("n"),
+          i => calls.update(_ + 1).as(i),
+          intSchema
+        )
+        fiber <- run(store, gate(node)).fork
+        _ <- advance(11.seconds)
+        result <- fiber.join.either
+        // the claim lands at 15 s; its daemon gives the lease back
+        _ <- advance(10.seconds)
+        _ <- store.claimMode.set(ClaimMode.Normal)
+        after <- probe(store)
+        ran <- calls.get
+      yield assertTrue(result.isLeft, acquired(after), ran == 0)
+    },
     test("a graph with no gate takes no lease") {
       for
         store <- ControlledStore.make()

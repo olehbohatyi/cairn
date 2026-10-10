@@ -9,13 +9,22 @@ import java.time.{Instant, OffsetDateTime, ZoneOffset}
 import javax.sql.DataSource
 import scala.util.Using
 
-/** Connection settings for [[PostgresStore.layer]]. Ours, not Hikari's - no pool type leaks out. */
+/**
+ * Connection settings for [[PostgresStore.layer]]. Ours, not Hikari's - no pool type leaks out.
+ *
+ * A process holds up to `maxPoolSize + leasePoolSize` connections, 14 by default. The lease pool
+ * has a socket timeout, `leaseSocketTimeoutSeconds`, so a lease call to a stalled server fails
+ * instead of occupying a connection and an uninterruptible claim forever; Hikari's own connection
+ * timeout bounds only the wait for a connection, not a query. The main pool has none, because a
+ * node's commit may legitimately take long.
+ */
 final case class PostgresConfig(
     jdbcUrl: String,
     user: String,
     password: String,
     maxPoolSize: Int = 10,
-    leasePoolSize: Int = 4
+    leasePoolSize: Int = 4,
+    leaseSocketTimeoutSeconds: Int = 20
 )
 
 /**
@@ -629,16 +638,23 @@ object PostgresStore:
     ZLayer.scoped(
       if config.leasePoolSize < 1 then
         ZIO.fail(StoreError.Backend("leasePoolSize must be at least 1"))
+      else if config.leaseSocketTimeoutSeconds < 1 then
+        ZIO.fail(StoreError.Backend("leaseSocketTimeoutSeconds must be at least 1"))
       else
         for
-          main <- pool(config, config.maxPoolSize, minimumIdle = None)
+          main <- pool(config, config.maxPoolSize, minimumIdle = None, socketTimeoutSeconds = None)
           // Lease operations get their own connections: a heartbeat that queued behind node
           // commits on a busy pool would be read as a lost lease and stop a healthy run. Size it
           // to the number of gate-bearing runs a process executes at once; a renewal that cannot
           // get a connection within the fence is an `Unconfirmed` stop.
           // one idle connection is enough: lease calls are infrequent, and Hikari would otherwise
           // open the whole pool up front, which adds up when many stores start at once
-          lease <- pool(config, config.leasePoolSize, minimumIdle = Some(1))
+          lease <- pool(
+            config,
+            config.leasePoolSize,
+            minimumIdle = Some(1),
+            socketTimeoutSeconds = Some(config.leaseSocketTimeoutSeconds)
+          )
           store <- make(main, lease)
         yield store
     )
@@ -657,7 +673,8 @@ object PostgresStore:
   private def pool(
       config: PostgresConfig,
       size: Int,
-      minimumIdle: Option[Int]
+      minimumIdle: Option[Int],
+      socketTimeoutSeconds: Option[Int]
   ): ZIO[Scope, StoreError, HikariDataSource] =
     ZIO.acquireRelease(
       ZIO
@@ -668,6 +685,7 @@ object PostgresStore:
           hc.setPassword(config.password)
           hc.setMaximumPoolSize(size)
           minimumIdle.foreach(n => hc.setMinimumIdle(math.min(n, size)))
+          socketTimeoutSeconds.foreach(n => hc.addDataSourceProperty("socketTimeout", n.toString))
           new HikariDataSource(hc)
         }
         .mapError(t => StoreError.Backend(s"could not open connection pool: ${t.getMessage}"))
