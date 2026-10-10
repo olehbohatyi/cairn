@@ -26,7 +26,10 @@ object NoiseMeasurement extends ZIOSpecDefault:
   private def summary(label: String, xs: Seq[Double]): String =
     f"NOISE $label n=${xs.size} p50=${pct(xs, 0.5)}%.1f p99=${pct(xs, 0.99)}%.1f max=${xs.max}%.1f ms"
 
-  /** Eight fibers committing checkpoints, four burning CPU in blocking threads. */
+  /** How many cores the burners leave free; 0 starved the run itself (see the results file). */
+  private val BurnersLeftFree = 1
+
+  /** Eight fibers committing checkpoints, one CPU burner per core, less `BurnersLeftFree`, on the default executor. */
   private def load(real: CheckpointStore): UIO[Fiber[Nothing, Unit]] =
     def commitsFrom(w: Int, i: Int): UIO[Nothing] =
       die(
@@ -43,12 +46,16 @@ object NoiseMeasurement extends ZIOSpecDefault:
         )
       ) *> commitsFrom(w, i + 1)
     val commits = ZIO.foreachPar(0 until 8)(w => commitsFrom(w, 0))
-    val burn = ZIO.foreachPar(0 until 4)(_ =>
-      ZIO.attemptBlockingInterrupt {
-        var x = 0L
-        while !Thread.currentThread.isInterrupted do x += 1
-      }.orDie
-    )
+    // on the default executor, where the heartbeat's ticks run: ZIO.succeed does not leave the
+    // executor, so each fiber holds a worker thread for 50 ms at a time. One per core.
+    val cores = math.max(1, java.lang.Runtime.getRuntime.availableProcessors() - BurnersLeftFree)
+    val spin = ZIO.succeed {
+      val end = java.lang.System.nanoTime() + 50000000L
+      var x = 0L
+      while java.lang.System.nanoTime() < end do x += 1
+      x
+    }
+    val burn = ZIO.foreachPar(0 until cores)(_ => spin.forever)
     (commits.unit <&> burn.unit).forkDaemon
 
   private def ticks(n: Int, ms: Long): UIO[Seq[Double]] =
@@ -129,6 +136,7 @@ object NoiseMeasurement extends ZIOSpecDefault:
         renewEvery = Some(167.millis),
         margin = Some(83.millis),
         releaseTimeout = Some(167.millis),
+        allowShortLease = true,
         claimTimeout = Some(167.millis)
       )
       .toOption

@@ -15,3 +15,13 @@ run2 NOISE tick-lateness idle n=300 p50=4.2 p99=6.1 max=50.6 ms
 run2 NOISE renewRun-roundtrip idle n=300 p50=4.1 p99=30.0 max=307.9 ms
 run2 NOISE tick-lateness loaded n=300 p50=2.0 p99=5.1 max=5.7 ms
 run2 NOISE renewRun-roundtrip loaded n=300 p50=2.6 p99=168.2 max=230.4 ms
+
+# Rerun after the review: the load now burns on the DEFAULT executor (ZIO.succeed spin, 50 ms per slice), where the heartbeat's ticks run. The first run's burn used attemptBlockingInterrupt, the blocking pool, so it never competed with the ticks; its 'loaded' lines above (run2) say nothing about executor starvation.
+# run3: burners = cores (4) on the default executor, 8 committing fibers: the loaded condition did not finish in 48 minutes (the measuring fibers were starved too) and the JVM had to be killed. Its idle lines before that:
+run3 NOISE tick-lateness idle n=300 p50=3.6 p99=5.6 max=6.6 ms
+run3 NOISE renewRun-roundtrip idle n=300 p50=4.3 p99=8.2 max=11.0 ms
+# run4: burners = cores - 1 (3), 8 committing fibers:
+run4 NOISE tick-lateness idle n=300 p50=4.5 p99=7.6 max=8.1 ms
+run4 NOISE renewRun-roundtrip idle n=300 p50=3.8 p99=8.7 max=32.8 ms
+run4 NOISE tick-lateness loaded n=300 p50=6.8 p99=10.2 max=56.9 ms
+run4 NOISE renewRun-roundtrip loaded n=300 p50=2.4 p99=39.4 max=134.0 ms
