@@ -1123,8 +1123,8 @@ Recorded at the code that would change, not just here.
   covered: a judge that times out after reporting spend, where the spend before
   the interrupt is read back but no test asserts it.
 - **`Gate` and suspension: Outcome threaded (a), the gate store built (b), the
-  interpreter's `Gate` built (c, steps 1 and 2); the lease, heartbeat and `resume`
-  (c, step 3), the stall measurement and the final docs are not.** `Interpreter`
+  interpreter's `Gate` built (c, steps 1 and 2); the lease, heartbeat,
+  `resume`, the stall measurement and the docs pass are built too (c, steps 3 and 4).** `Interpreter`
   returns an internal `Outcome`, `Done(value)` or `Held(at)`, where `at` is a
   `HeldGate(key, segments, attempt, since)` taken from the gate evaluation this run
   read back from the store, never rebuilt from `pendingGates` (which can list rows
@@ -1299,9 +1299,8 @@ Recorded at the code that would change, not just here.
     time, once the zombie has stopped. Recovery needing two deletes is odd and is
     stated here so nobody finds it by surprise.
   - Decided: `GraphError` gains `AwaitingApproval` (done), `ApprovalDenied` (done,
-    added after it) and `RunBusy(runId, holder, expiresAt)` (the case exists; a
-    caller retries it later; raised only for gate-bearing graphs, which nothing
-    raises yet), in that order of arrival. `StoreError.LeaseLost` carries a reason,
+    added after it) and `RunBusy(runId, holder, expiresAt, mayHavePartlyRun)` (a caller retries it later;
+    raised only for gate-bearing graphs), in that order of arrival. `StoreError.LeaseLost` carries a reason,
     `Deleted` (the row was gone while the run held its token, which only a delete
     causes) or `Unconfirmed` (a renewal was not confirmed in time), because an
     operator acts differently on each. `Renewal.Lost(current)` and
@@ -1383,8 +1382,8 @@ Recorded at the code that would change, not just here.
     after one the holder cannot see the gap and only its next renewal reveals the
     loss. A JDBC call under `attemptBlocking` is not interrupted, so a commit
     already in flight completes (write-once makes that safe) and bounds how fast a
-    run stops. The claim is itself uninterruptible, so a claim that hangs is
-    bounded only by the driver's connection timeout. A default executor starved by
+    run stops. The claim is itself uninterruptible, so it is bounded explicitly:
+    see "The claim is bounded" below. A default executor starved by
     a node that does CPU work without yielding can starve the heartbeat too, which
     reads as `Unconfirmed`. A process that is paused whole (a GC or VM freeze) may
     commit once after its lease expired, before its fence fiber runs. An
@@ -1450,17 +1449,70 @@ Recorded at the code that would change, not just here.
     this call took the lease and lost it to a takeover mid-run, after nodes ran;
     their checkpoints are committed and the next holder replays them. The decision
     stands; retrying the same call later proceeds.
+  - What `resume` reports, for a caller. `Interpreter.resume` has an error channel
+    and a value channel. The error channel, `GraphError[Nothing]`, means the *decide
+    step* failed (a store error, say), so the decision may or may not be recorded; a
+    caller retries the same call. Everything after a recorded decision is a value:
+    `Ran` (finished, or held at the next gate), `DecidedButBusy` (another holder has
+    the run), `DecidedButFailed(error)` (the run failed for any reason a run fails,
+    `ApprovalDenied` after a denial included); a refused decision is `NotApplied`.
+    The two decided-but-not-done cases are never answered with the opposite
+    decision, because a failure reads like a refusal. Retrying the same call
+    proceeds from the checkpoints in every case. `runOrSuspend` callers see no
+    `Resumed`; a bare `RunBusy` there has one of two origins, told apart by
+    `mayHavePartlyRun`: false, the lease was already held when this call tried to
+    claim it, nothing ran; true, this call held the lease and lost it to a
+    takeover, nodes ran and an in-flight one is re-run, and re-billed, by the next
+    holder. Wrapping was decided against: `DecidedButFailed` carries the
+    `GraphError[E]` as is, and no second error type exists.
+  - The claim is bounded. The claim runs inside the uninterruptible acquire, so a
+    claim that hangs (a stalled server, a dropped connection) would have hung the
+    run and everything above it, uninterruptibly. It now runs in a daemon, raced
+    against an interruptible timer of `RunLease.claimTimeout` (default the renewal
+    interval, the same shape as the release bound); on timeout the run fails with
+    `StoreFailed(StoreError.Backend("the lease claim did not return within N ms"))`
+    and takes nothing. A claim that lands after the caller gave up took a lease
+    nobody holds a token for: the daemon releases it, and expiry covers a lost
+    release. The lease pool also has a JDBC `socketTimeout`
+    (`PostgresConfig.leaseSocketTimeoutSeconds`, default 20, refused below 1), so the
+    abandoned call frees its connection instead of holding it. Tested against a
+    paused container (`docker pause`) and with mutations on the timeout, the late
+    release, the socket timeout and its validation.
+  - The lease floor. `RunLease.of` refuses a lease under `RunLease.MinLease` (3 s)
+    unless `allowShortLease = true`. Basis, measured
+    (`measurements/results/noise-and-decomposition.txt`, 300 samples each, local
+    `postgres:16-alpine`): tick lateness of a 167 ms sleep, idle, p99 12.0 and max
+    22.1 ms in one run and p99 6.1 and max 50.6 ms in the next; `renewRun` round
+    trip, idle, p99 21.1 and max 36.5 ms, then p99 30.0 and max 307.9 ms. Under 4
+    busy-loop threads and 8 committing fibers: lateness p99 5.1, max 5.7 ms (no
+    worse than idle, so that load does not starve the scheduler here), round trip
+    p99 168.2 and max 230.4 ms. The two idle runs differ by an order of magnitude
+    in their maxima, so these are maxima of single runs and not bounds. The renewal
+    interval is a third of the lease and a renewal is abandoned after it, so the
+    floor is where that interval is about three times the largest round trip seen
+    (308 ms): 1 s, a 3 s lease. The fence margin, a sixth, is 500 ms there, ten
+    times the worst lateness. This guards against the configuration that
+    false-stopped healthy runs here and is not a proof that 3 s is safe elsewhere:
+    the numbers come from a loopback container, and a remote database adds its own
+    round trip. Tests and the stall harness opt in with `allowShortLease`.
   - Deploy consequence. A bump of `Fingerprint.Version` makes every suspended run
     undecidable: `GateDecisions.decide` and `pending` fail with
     `GraphMismatch(FormatChanged)` until the run is rebound, consistent with the
     guard's policy for any stored text of another version.
-  - Verified. Counts, from the last reported figure to now: core 63 to 68
-    (`RunLeaseSpec` 5); storeMemory 107 to 133 (`LeaseRunSpec` 22, `ResumeSpec` 7
-    to 9, `GateDecisionsSpec` 7 to 8, `OverlapSpec` 1); storePostgres 221 to 227
-    (`PostgresLeasePoolSpec` 4, and the contract's takeover-then-release test,
-    which `storePostgres` runs once against each store, so a contract test adds 2
-    there and nothing in storeMemory; the 3b `Gone` fix added the same one).
-    Thirty-one content mutations, each caught. Against `LeaseRunSpec` and
+  - Verified. Counts, taken with `sbt "<module>/testOnly cairn.*"` (the plain `test` task
+    printed one summary line here that was not the module's total and is not used):
+    core 70, storeMemory 137, storePostgres 229, 0 failed in each. From the figures
+    reported before the lease work (core 63, storeMemory 107, storePostgres 221):
+    core +7 (`RunLeaseSpec` 5, the claim timeout 1, the floor 1); storeMemory +30
+    (`LeaseRunSpec` 24, `ResumeSpec` 7 to 11, `GateDecisionsSpec` 7 to 8,
+    `OverlapSpec` 1); storePostgres +8 (`PostgresLeasePoolSpec` 6, and the contract's
+    takeover-then-release test, which `storePostgres` runs once against each store,
+    so a contract test adds 2 there and nothing in storeMemory; the 3b `Gone` fix
+    added the same one). Earlier figures in this file (132 and 133 for storeMemory,
+    227 for storePostgres) were the totals at those commits.
+    Thirty-one content mutations, each caught, then six more on the claim bound and
+    the lease pool's socket timeout and two on the lease floor, each caught (the
+    claim-bound ones are those listed in its bullet). Against `LeaseRunSpec` and
     `ResumeSpec` (25): lease not taken; a gate-free graph leased; lease never
     released; released only on success; heartbeat never renewing; `Lost` ignored
     with a holder; `Lost` ignored with none; fence removed; fence at the lease and
@@ -1494,9 +1546,20 @@ Recorded at the code that would change, not just here.
     second pool), the driver's SSL probe ("An error occurred while setting up the
     SSL connection", now skipped for the container, which has no SSL), and the
     starvation test, whose precondition was a 500 ms sleep and is now a wait on
-    the database for two queued backends. After: 0 of 9 (six runs, then three
-    after the `renewRun` change). Nine clean runs only bound the rate at about a
-    third at 95%, so this is watched and not closed.
+    the database for two queued backends. After: 0 of 9, but not nine runs of one tree: six ran
+    before the `renewRun` autocommit change and three after it, so the nine span
+    different code. Nine clean runs only bound the rate at about a third at 95%, so
+    this is watched and not closed. The SSL probe is the open one. It was seen only
+    in those early runs, as the driver's `An error occurred while setting up the SSL
+    connection`, while eight stores opened two pools each at once. A later
+    experiment opened 96 connections in a burst, with the default `sslmode` and
+    with `sslmode=disable`, and neither failed (`SSLBURST` in
+    `measurements/results/noise-and-decomposition.txt`): the cause is not
+    reproduced, and "a burst of new connections fails the probe" is a hypothesis,
+    not a finding. If it is real it is real for a deployment too, and
+    `sslmode=disable` in `PostgresTestSupport.noSsl` only hides it from the tests.
+    It is a test-only setting; a deployment against a server with TLS must not copy
+    it. Nothing else was done about it.
   - Stall measurement (step 4). Predictions were written before the run and are
     unchanged; the setup and the criterion are as written. Trees: the discarded
     first run was at `0e9c9cb` (`renewRun` inside a transaction); the final runs
@@ -1522,12 +1585,23 @@ Recorded at the code that would change, not just here.
     same stops from N=167 ms up, never a takeover before the stop in any row
     (met). A hung `renewRun`: overlap 0 and exactly one renewal sent (met); the
     stop at 417 ms: MISSED by 16 to 21 ms, at a median of 433 and 438 ms in two
-    runs, not exactly 417 (my clock starts before the bind, about 5 ms, and the
-    stop time includes the release phase). A node that blocks uninterruptibly for
+    runs, not exactly 417. Decomposed afterwards (`DECOMP` lines, 9 trials after 2
+    warm-ups, medians): bind plus the claim sent at 5.0 ms; the claim round trip
+    2.8; the first renewal sent at 172.3; the node interrupted at 420.9; release
+    started at 421.6 and ended at 424.2; the run returned at 424.3, with a worst
+    return of 443.1. So about 5 ms of bind before the fence's clock starts, the
+    fence at 417 from the claim, and about 3 ms of interrupt, release and return:
+    roughly 429 ms from the start, which accounts for the medians of 433 and 438
+    within the spread. The earlier explanation named only the bind and the release
+    phase without numbers; these are the numbers. A node that blocks uninterruptibly for
     200 ms from about 370 ms: the run returned at a median of 626 ms, since the
     interrupt waited for the node; the claimer took the lease before the holder
     stopped in 7 of 7; the largest overlap was 112 ms against up to about 117
-    predicted, inside the criterion of 83 + 200 + 20 = 303 ms (met). Not
+    predicted (the discarded first run's overlap metric was wrong: it was taken
+    against the last node's completion and a claimer that could start before the
+    holder's own claim, which produced an "overlap" of 1207 ms, longer than the run;
+    the corrected metric is the claimer's acquire to the holder's return), inside the
+    criterion of 83 + 200 + 20 = 303 ms (met). Not
     predicted: with a healthy store the run was stopped as `Unconfirmed` in 1 of 7
     trials in the first corrected run and in 0 of 7 in the rerun of the
     reconstructed harness, the sign of the 500 ms lease being at the edge of what
