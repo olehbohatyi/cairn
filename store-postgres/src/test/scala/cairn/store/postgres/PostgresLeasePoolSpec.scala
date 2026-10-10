@@ -26,13 +26,29 @@ object PostgresLeasePoolSpec extends ZIOSpecDefault:
   /** Takes the per-run advisory lock `delete`, `bind` and the gate operations queue on. */
   private def takeLock(c: PostgreSQLContainer, run: String): Task[Connection] =
     ZIO.attemptBlocking {
-      val conn = DriverManager.getConnection(c.jdbcUrl, c.username, c.password)
+      val conn =
+        DriverManager.getConnection(PostgresTestSupport.noSsl(c.jdbcUrl), c.username, c.password)
       conn.setAutoCommit(false)
       val st = conn.prepareStatement("SELECT pg_advisory_xact_lock(727275, hashtext(?))")
       st.setString(1, run)
       st.execute()
       conn
     }
+
+  /** Waits until `n` backends are queued on an advisory lock, asked of the database itself. */
+  private def awaitWaiters(conn: Connection, n: Int): Task[Unit] =
+    ZIO
+      .attemptBlocking {
+        val st = conn.createStatement()
+        val rs = st.executeQuery(
+          "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted"
+        )
+        rs.next()
+        rs.getInt(1)
+      }
+      .repeat(Schedule.spaced(50.millis) && Schedule.recurUntil((count: Int) => count >= n))
+      .timeoutFail(new RuntimeException(s"fewer than $n backends queued on the lock"))(10.seconds)
+      .unit
 
   private def dropLock(conn: Connection): UIO[Unit] =
     ZIO.attemptBlocking { conn.rollback(); conn.close() }.ignore
@@ -70,7 +86,8 @@ object PostgresLeasePoolSpec extends ZIOSpecDefault:
             .foreach(0 until 2)(i =>
               stored(store.evaluateGate(run, NodeId(s"g$i"), Attempt.first, true, t0)).fork
             )
-          _ <- ZIO.sleep(500.millis)
+          // both hostage calls are queued on the lock, each holding a main connection
+          _ <- awaitWaiters(lock, 2)
           // proof the main pool is exhausted: a plain read cannot get a connection
           starved <- stored(store.gateState(RunId("other"), NodeId("g"), Attempt.first))
             .timeout(1.second)

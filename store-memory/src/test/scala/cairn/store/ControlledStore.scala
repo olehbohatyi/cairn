@@ -13,6 +13,8 @@ enum Renew:
   case LostTo(holder: String)
   case LostNone
   case Slow(by: Duration)
+  case Uninterruptible(by: Duration)
+  case SlowLost(by: Duration)
 
 /**
  * A store over another one that counts lease calls and lets a test script what `renewRun` does: the
@@ -25,7 +27,9 @@ final class ControlledStore(
     val claims: Ref[Int],
     val renewals: Ref[Int],
     val releases: Ref[Int],
-    val hangRelease: Ref[Boolean]
+    val hangRelease: Ref[Boolean],
+    val afterClaim: Ref[UIO[Unit]],
+    val renewTimes: Ref[Chunk[Long]]
 ) extends CheckpointStore:
   def get(r: RunId, n: NodeId, a: Attempt) = underlying.get(r, n, a)
   def commit(c: Checkpoint) = underlying.commit(c)
@@ -57,7 +61,8 @@ final class ControlledStore(
   def gateDecisions(r: RunId) = underlying.gateDecisions(r)
 
   def claimRun(r: RunId, holder: String, lease: Duration) =
-    claims.update(_ + 1) *> underlying.claimRun(r, holder, lease)
+    claims.update(_ + 1) *>
+      underlying.claimRun(r, holder, lease).tap(_ => afterClaim.get.flatten)
 
   def releaseRun(r: RunId, token: Long) =
     releases.update(_ + 1) *>
@@ -65,6 +70,7 @@ final class ControlledStore(
 
   def renewRun(r: RunId, token: Long, lease: Duration): IO[StoreError, Renewal] =
     renewals.update(_ + 1) *>
+      Clock.nanoTime.flatMap(t => renewTimes.update(_ :+ t)) *>
       script
         .modify {
           case head :: tail => (head, tail)
@@ -78,6 +84,9 @@ final class ControlledStore(
             ZIO.succeed(Renewal.Lost(Some(LeaseHolder(holder, Instant.EPOCH))))
           case Renew.LostNone => ZIO.succeed(Renewal.Lost(None))
           case Renew.Slow(by) => ZIO.sleep(by) *> underlying.renewRun(r, token, lease)
+          case Renew.Uninterruptible(by) =>
+            ZIO.uninterruptible(ZIO.sleep(by)) *> underlying.renewRun(r, token, lease)
+          case Renew.SlowLost(by) => ZIO.sleep(by) *> ZIO.succeed(Renewal.Lost(None))
         }
 
 object ControlledStore:
@@ -89,4 +98,6 @@ object ControlledStore:
       renewals <- Ref.make(0)
       releases <- Ref.make(0)
       hang <- Ref.make(false)
-    yield new ControlledStore(inner, s, fallback, claims, renewals, releases, hang)
+      hook <- Ref.make[UIO[Unit]](ZIO.unit)
+      times <- Ref.make(Chunk.empty[Long])
+    yield new ControlledStore(inner, s, fallback, claims, renewals, releases, hang, hook, times)

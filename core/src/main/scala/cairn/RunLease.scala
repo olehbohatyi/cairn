@@ -9,13 +9,18 @@ import zio.*
  * The holder renews every `renewEvery`. A renewal is stamped with the holder's monotonic clock when
  * it is *sent*, and the store's expiry is at least that stamp plus `lease`, so the stamp of the
  * last confirmed renewal is a conservative local deadline. The holder stops itself `margin` before
- * that deadline whether or not a renewal has come back, which is the guarantee: a renewal that
- * hangs, or a partition that returns no error at all, cannot keep a run going past its lease.
+ * that deadline whether or not a renewal has come back: a renewal that hangs, or a partition that
+ * returns no error at all, cannot stop the interrupt from being sent. What is bounded is when the
+ * interrupt is sent, not when the run stops: interruption waits for the node that is running, so
+ * uninterruptible work (a JDBC commit already in flight, a blocking call) runs on to its end and
+ * extends the overlap by that long. The fence also needs its fiber to be scheduled.
  *
  * Assumes the holder's monotonic clock and the store's clock tick at the same rate. On Linux
  * `nanoTime` may not count a host suspend, so after one the holder cannot see the gap, and only its
  * next renewal reveals the loss. `holder` is informational, a name and not an identity; only the
- * lease token is liveness.
+ * lease token is liveness. The default holder is one random name per JVM, so every user of
+ * `RunLease.default` in a process shares it, which is why a second claim under the same name is
+ * still refused.
  */
 final case class RunLease private (
     lease: Duration,

@@ -7,8 +7,11 @@ package cairn
  * run with no binding. `DecidedButBusy` means the decision is recorded, but another process holds
  * the run's lease (a first resume still running, say): it is a value and not a failure so that a
  * caller does not mistake it for a refusal; retry the same call later and it proceeds.
+ * `mayHavePartlyRun` is false when the lease was already held at the claim, so nothing ran, and
+ * true when this call took the lease and then lost it to a takeover mid-run, after nodes ran: their
+ * checkpoints are committed and the next holder replays them.
  */
 enum Resumed[+O]:
   case Ran(result: Either[Suspended, O])
   case NotApplied(result: DecideResult)
-  case DecidedButBusy(holder: String, expiresAt: java.time.Instant)
+  case DecidedButBusy(holder: String, expiresAt: java.time.Instant, mayHavePartlyRun: Boolean)

@@ -23,6 +23,14 @@ object LeaseRunSpec extends ZIOSpecDefault:
 
   private def advance(d: Duration): UIO[Unit] = TestClock.adjust(d) *> settle
 
+  /**
+   * Waits until the heartbeat's two loops are asleep on the test clock. They are daemons and may be
+   * scheduled after the test starts moving the clock; a test that counts ticks must not start
+   * counting before the beat has registered its first sleep.
+   */
+  private val awaitHeartbeat: UIO[Unit] =
+    (ZIO.yieldNow *> TestClock.sleeps).repeatUntil(_.size >= 2).unit
+
   /** A node that signals it started, then waits to be released; records being interrupted. */
   private def waiting(
       started: Promise[Nothing, Unit],
@@ -115,6 +123,29 @@ object LeaseRunSpec extends ZIOSpecDefault:
         done <- fiber.join
       yield assertTrue(stillReleasing.isEmpty, before == during, done == Right(2))
     },
+    test("an interrupt that lands just after the claim returns still releases the lease") {
+      for
+        store <- ControlledStore.make()
+        claimed <- Promise.make[Nothing, Unit]
+        // the store has granted the lease; the caller has not seen the answer yet
+        _ <- store.afterClaim.set(claimed.succeed(()).unit *> ZIO.sleep(1.second))
+        calls <- Ref.make(0)
+        node = Node.Effect[Any, String, Int, Int](
+          NodeId("n"),
+          i => calls.update(_ + 1).as(i),
+          intSchema
+        )
+        fiber <- run(store, gate(node)).fork
+        _ <- claimed.await
+        interrupting <- fiber.interrupt.fork
+        // let the claim's pause end, in case the claim cannot be interrupted
+        _ <- advance(2.seconds)
+        _ <- interrupting.join
+        _ <- store.afterClaim.set(ZIO.unit)
+        after <- probe(store)
+        ran <- calls.get
+      yield assertTrue(acquired(after), ran == 0)
+    },
     test("a graph with no gate takes no lease") {
       for
         store <- ControlledStore.make()
@@ -199,12 +230,15 @@ object LeaseRunSpec extends ZIOSpecDefault:
         )
         result <- run(store, gate(node)).either
         ran <- calls.get
+        releases <- store.releases.get
       yield assertTrue(
         result.left.exists {
           case GraphError.RunBusy(`runId`, "other-pod", _) => true
           case _ => false
         },
-        ran == 0
+        ran == 0,
+        // nothing was taken, so nothing is released
+        releases == 0
       )
     },
     test("the heartbeat renews, so the lease outlives its first term") {
@@ -360,6 +394,80 @@ object LeaseRunSpec extends ZIOSpecDefault:
         _ <- release.succeed(())
         done <- fiber.join
       yield assertTrue(renewals >= 5, done == Right(2))
+    },
+    test("an uninterruptible renewal does not stall the ticks: they stay on time and are skipped") {
+      // a 100 s lease keeps the fence out of the way. Each renewal takes 15 s and cannot be
+      // interrupted; the timeout still returns at 10 s, so the loop keeps its cadence. Sent at
+      // 10 s, in flight until 25 s (the 20 s tick is skipped), sent again at 30 s.
+      val config = RunLease
+        .of(lease = 100.seconds, renewEvery = Some(10.seconds), margin = Some(16.seconds))
+        .toOption
+        .get
+      for
+        store <- ControlledStore.make(fallback = Renew.Uninterruptible(15.seconds))
+        started <- Promise.make[Nothing, Unit]
+        release <- Promise.make[Nothing, Unit]
+        interrupted <- Ref.make(false)
+        fiber <- RunLease
+          .within(config)(run(store, gate(waiting(started, release, interrupted))))
+          .fork
+        _ <- started.await
+        _ <- awaitHeartbeat
+        _ <- advance(1.second).repeatN(44)
+        times <- store.renewTimes.get
+        _ <- release.succeed(())
+        done <- fiber.join
+      yield assertTrue(times.map(_ / 1000000000L) == Chunk(10L, 30L), done == Right(2))
+    },
+    test("error, a renewal that gets no answer in time, error: two errors, so the run stops") {
+      // the timeout neither counts nor resets. 10 s: error (1). 20 s: sent, no answer by 30 s.
+      // 30 s: skipped, a renewal is in flight. 40 s: error (2), stop.
+      val config = RunLease
+        .of(lease = 100.seconds, renewEvery = Some(10.seconds), margin = Some(16.seconds))
+        .toOption
+        .get
+      for
+        store <- ControlledStore.make(
+          script = List(Renew.Fail, Renew.Slow(15.seconds), Renew.Fail),
+          fallback = Renew.Normal
+        )
+        started <- Promise.make[Nothing, Unit]
+        release <- Promise.make[Nothing, Unit]
+        interrupted <- Ref.make(false)
+        fiber <- RunLease
+          .within(config)(run(store, gate(waiting(started, release, interrupted))))
+          .fork
+        _ <- started.await
+        _ <- awaitHeartbeat
+        _ <- advance(1.second).repeatN(38)
+        before <- fiber.poll
+        _ <- advance(2.seconds)
+        result <- fiber.join.either
+        renewals <- store.renewals.get
+      yield assertTrue(
+        before.isEmpty,
+        result.left.exists {
+          case GraphError.StoreFailed(_, _: StoreError.Backend) => true
+          case _ => false
+        },
+        renewals == 3
+      )
+    },
+    test("a renewal still in flight when the run ends cannot turn the finished run into a failure") {
+      for
+        store <- ControlledStore.make(fallback = Renew.SlowLost(5.seconds))
+        started <- Promise.make[Nothing, Unit]
+        release <- Promise.make[Nothing, Unit]
+        interrupted <- Ref.make(false)
+        fiber <- run(store, gate(waiting(started, release, interrupted))).fork
+        _ <- started.await
+        // the 10 s tick sends a renewal that will answer Lost at 15 s; the run ends at 12 s
+        _ <- advance(12.seconds)
+        _ <- release.succeed(())
+        done <- fiber.join
+        _ <- advance(30.seconds)
+        renewals <- store.renewals.get
+      yield assertTrue(done == Right(2), renewals == 1)
     },
     test("the fence does not fire while renewals are confirmed, however long the run") {
       for

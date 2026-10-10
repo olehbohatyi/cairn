@@ -54,7 +54,15 @@ object Interpreter:
       input: I,
       runId: RunId
   ): ZIO[R & CheckpointStore, GraphError[E], Either[Suspended, O]] =
-    runOutcome(node, input, runId).map {
+    runOrSuspendWith(node, input, runId, ZIO.unit)
+
+  private def runOrSuspendWith[R, E, I, O](
+      node: Node[R, E, I, O],
+      input: I,
+      runId: RunId,
+      onClaimed: UIO[Unit]
+  ): ZIO[R & CheckpointStore, GraphError[E], Either[Suspended, O]] =
+    runOutcomeWith(node, input, runId, onClaimed).map {
       case Outcome.Done(value) => Right(value)
       case Outcome.Held(at) =>
         Left(
@@ -100,26 +108,41 @@ object Interpreter:
   /**
    * The run after a decision. If another process holds the run's lease, the decision is recorded
    * and the caller is told so as a value, not as a failure: a failure here reads like a refusal,
-   * and a handler that retries a refusal with the opposite decision would be wrong.
+   * and a handler that retries a refusal with the opposite decision would be wrong. A `RunBusy` can
+   * come from the claim, before anything ran, or from a heartbeat that lost the lease to a takeover
+   * mid-run, after nodes did; `mayHavePartlyRun` says which, from whether this call's claim had
+   * succeeded.
    */
   private def ranOrBusy[R, E, I, O](
       node: Node[R, E, I, O],
       input: I,
       runId: RunId
   ): ZIO[R & CheckpointStore, GraphError[E], Resumed[O]] =
-    runOrSuspend(node, input, runId)
-      .map(Resumed.Ran(_))
-      .catchSome { case GraphError.RunBusy(_, holder, expiresAt) =>
-        ZIO.succeed(Resumed.DecidedButBusy(holder, expiresAt))
-      }
+    Ref.make(false).flatMap { claimed =>
+      runOrSuspendWith(node, input, runId, claimed.set(true))
+        .map(Resumed.Ran(_))
+        .catchSome { case GraphError.RunBusy(_, holder, expiresAt) =>
+          claimed.get.map(Resumed.DecidedButBusy(holder, expiresAt, _))
+        }
+    }
 
   private[cairn] def runOutcome[R, E, I, O](
       node: Node[R, E, I, O],
       input: I,
       runId: RunId
   ): ZIO[R & CheckpointStore, GraphError[E], Outcome[O]] =
+    runOutcomeWith(node, input, runId, ZIO.unit)
+
+  private def runOutcomeWith[R, E, I, O](
+      node: Node[R, E, I, O],
+      input: I,
+      runId: RunId,
+      onClaimed: UIO[Unit]
+  ): ZIO[R & CheckpointStore, GraphError[E], Outcome[O]] =
     bind(node, runId) *>
-      RunLeasing.guard(node, runId)(run(node, input, runId, Attempt.first, Path.root))
+      RunLeasing.guard(node, runId, onClaimed)(
+        run(node, input, runId, Attempt.first, Path.root)
+      )
 
   /**
    * Binds the run to the graph before any node runs, so a graph that is not the run's own is

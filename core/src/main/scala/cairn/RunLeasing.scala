@@ -16,29 +16,59 @@ private[cairn] object RunLeasing:
   def hasGate(graph: Node[?, ?, ?, ?]): Boolean =
     Path.walk(graph).exists(_.node.isInstanceOf[Node.Gate[?, ?, ?, ?]])
 
-  def guard[R, E, A](graph: Node[?, ?, ?, ?], runId: RunId)(
+  /** What the acquire step took: the lease, its heartbeat, and what to release it with. */
+  final private case class Held(
+      token: Long,
+      beat: Heartbeat,
+      store: CheckpointStore,
+      config: RunLease
+  )
+
+  /**
+   * The claim and the start of the heartbeat are one uninterruptible acquire, so an interrupt
+   * cannot land between the store granting a lease and the run being able to release it, and the
+   * release is guaranteed once the claim has succeeded. A claim that finds the lease held took
+   * nothing: it is modelled as `Left` and nothing is released for it. `onClaimed` runs once the
+   * lease is held, for the caller that must tell a claim-time `RunBusy` from a mid-run one.
+   */
+  def guard[R, E, A](graph: Node[?, ?, ?, ?], runId: RunId, onClaimed: UIO[Unit] = ZIO.unit)(
       body: ZIO[R & CheckpointStore, GraphError[E], A]
   ): ZIO[R & CheckpointStore, GraphError[E], A] =
     if !hasGate(graph) then body
     else
-      for
-        config <- RunLease.ref.get
-        store <- ZIO.service[CheckpointStore]
-        // stamped before the claim is sent: the lease is at least this old when it starts
-        sentAt <- Clock.nanoTime
-        claim <- store
-          .claimRun(runId, config.holder, config.lease)
-          .mapError(GraphError.StoreFailed(graph.id, _))
-        result <- claim match
-          case Claim.Busy(holder, expiresAt) =>
-            ZIO.fail(GraphError.RunBusy(runId, holder, expiresAt))
-          case Claim.Acquired(token) =>
-            ZIO.acquireReleaseWith(
-              Heartbeat.start(store, runId, token, config, graph.id, sentAt)
-            )(beat => beat.stop *> release(store, runId, token, config))(beat =>
-              body.raceFirst(beat.failed)
-            )
-      yield result
+      ZIO.acquireReleaseWith(acquire(graph, runId, onClaimed))(relinquish(runId)) {
+        case Left(Claim.Busy(holder, expiresAt)) =>
+          ZIO.fail(GraphError.RunBusy(runId, holder, expiresAt))
+        case Right(held) => body.raceFirst(held.beat.failed)
+      }
+
+  private def acquire(
+      graph: Node[?, ?, ?, ?],
+      runId: RunId,
+      onClaimed: UIO[Unit]
+  ): ZIO[CheckpointStore, GraphError[Nothing], Either[Claim.Busy, Held]] =
+    for
+      config <- RunLease.ref.get
+      store <- ZIO.service[CheckpointStore]
+      // stamped before the claim is sent: the lease is at least this old when it starts
+      sentAt <- Clock.nanoTime
+      claim <- store
+        .claimRun(runId, config.holder, config.lease)
+        .mapError(GraphError.StoreFailed(graph.id, _))
+      held <- claim match
+        case busy: Claim.Busy => ZIO.succeed(Left(busy))
+        case Claim.Acquired(token) =>
+          onClaimed *>
+            Heartbeat
+              .start(store, runId, token, config, graph.id, sentAt)
+              .map(beat => Right(Held(token, beat, store, config)))
+    yield held
+
+  private def relinquish(runId: RunId)(taken: Either[Claim.Busy, Held]): UIO[Unit] =
+    taken match
+      case Left(_) => ZIO.unit
+      case Right(held) =>
+        held.beat.stop *> release(held.store, runId, held.token, held.config)
 
   /**
    * Release, waiting no longer than `releaseTimeout` and ignoring its failure: expiry covers a
@@ -80,6 +110,8 @@ private[cairn] object RunLeasing:
         confirmed <- Ref.make(claimedSentAt)
         inFlight <- Ref.make(false)
         outstanding <- Ref.make(Option.empty[Fiber[StoreError, Renewal]])
+        // consecutive store errors. An error counts; a confirmed renewal resets the count; a renewal
+        // that gets no answer in time neither counts nor resets, so error, timeout, error is two.
         failures <- Ref.make(0)
         fire = (error: GraphError[Nothing]) => signal.succeed(error).unit
 

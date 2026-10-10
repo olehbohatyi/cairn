@@ -137,7 +137,13 @@ object PostgresCrashRecoverySpec extends ZIOSpecDefault:
         _ <- adminExec(c, "CREATE DATABASE migrate_race")
         config = PostgresTestSupport
           .configFor(c)
-          .copy(jdbcUrl = c.jdbcUrl.replace(s"/${c.databaseName}", "/migrate_race"))
+          .copy(
+            jdbcUrl = c.jdbcUrl.replace(s"/${c.databaseName}", "/migrate_race"),
+            // the test is about the migration lock, not pool size: eight stores of the default
+            // size would open more connections than the server allows
+            maxPoolSize = 4,
+            leasePoolSize = 1
+          )
         results <- ZIO.foreachPar(1 to 8)(_ => ZIO.scoped(PostgresStore.layer(config).build).either)
       yield assertTrue(results.forall(_.isRight))
     }

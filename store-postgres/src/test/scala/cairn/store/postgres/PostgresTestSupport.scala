@@ -25,7 +25,13 @@ object PostgresTestSupport:
   val PoolSize = 16
 
   def configFor(c: PostgreSQLContainer): PostgresConfig =
-    PostgresConfig(c.jdbcUrl, c.username, c.password, maxPoolSize = PoolSize)
+    // The container has no SSL; the driver's SSL probe failed intermittently during bursts of new
+    // connections ("An error occurred while setting up the SSL connection"), so tests skip it.
+    PostgresConfig(noSsl(c.jdbcUrl), c.username, c.password, maxPoolSize = PoolSize)
+
+  def noSsl(jdbcUrl: String): String =
+    if jdbcUrl.contains("sslmode=") then jdbcUrl
+    else jdbcUrl + (if jdbcUrl.contains("?") then "&" else "?") + "sslmode=disable"
 
   /** A store over its own connection pool; the pool closes when `Scope` does. */
   def openStore(c: PostgreSQLContainer): ZIO[Scope, StoreError, CheckpointStore] =

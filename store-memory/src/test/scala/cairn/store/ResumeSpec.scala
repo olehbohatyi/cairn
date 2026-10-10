@@ -167,18 +167,51 @@ object ResumeSpec extends ZIOSpecDefault:
             case _ => -1L
         )
         retried <- resume(store, g, gate, Decision.Grant)
-      yield assertTrue(
-        busy == Resumed.DecidedButBusy(
-          "first-resume",
-          busy match
-            case Resumed.DecidedButBusy(_, at) => at
-            case _ => java.time.Instant.EPOCH
-        ),
-        state.map(_.status) == Some(GateStatus.Granted),
-        ranMeanwhile == 0,
-        // the retry of the same call proceeds: the decision stands
-        retried == Resumed.Ran(Right(3))
-      )
+      yield busy match
+        case Resumed.DecidedButBusy(holder, _, partly) =>
+          assertTrue(
+            holder == "first-resume",
+            // the lease was already held at the claim: nothing ran
+            !partly,
+            state.map(_.status) == Some(GateStatus.Granted),
+            ranMeanwhile == 0,
+            // the retry of the same call proceeds: the decision stands
+            retried == Resumed.Ran(Right(3))
+          )
+        case other => assertNever(s"expected DecidedButBusy, got $other")
+    },
+    test("a resume that loses its lease to a takeover mid-run says it may have partly run") {
+      for
+        store <- ControlledStore.make(fallback = Renew.LostTo("pod-x"))
+        before <- Ref.make(0)
+        started <- Promise.make[Nothing, Unit]
+        never <- Promise.make[Nothing, Unit]
+        interrupted <- Ref.make(false)
+        post = Node.Effect[Any, String, Int, Int](
+          NodeId("post"),
+          i => (started.succeed(()) *> never.await.as(i)).onInterrupt(interrupted.set(true)),
+          intSchema
+        )
+        g: Graph = Node.Seq(NodeId("s"), gated("g", counted("pre", before)), post)
+        gate <- firstGate(store, g)
+        fiber <- resume(store, g, gate, Decision.Grant).fork
+        // the run is past the gate and inside `post` when its heartbeat learns of the takeover
+        _ <- started.await
+        _ <- TestClock.adjust(10.seconds)
+        _ <- ZIO.yieldNow.repeatN(40)
+        result <- fiber.join
+        wasInterrupted <- interrupted.get
+        state <- store.gateState(runId, gate.key, gate.attempt)
+      yield result match
+        case Resumed.DecidedButBusy(holder, _, partly) =>
+          assertTrue(
+            holder == "pod-x",
+            // `post` had started: this is not "nothing ran"
+            partly,
+            wasInterrupted,
+            state.map(_.status) == Some(GateStatus.Granted)
+          )
+        case other => assertNever(s"expected DecidedButBusy, got $other")
     },
     test("after the grant the run can hold again at the next gate") {
       for

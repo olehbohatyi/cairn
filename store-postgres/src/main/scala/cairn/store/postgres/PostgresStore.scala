@@ -628,12 +628,14 @@ object PostgresStore:
         ZIO.fail(StoreError.Backend("leasePoolSize must be at least 1"))
       else
         for
-          main <- pool(config, config.maxPoolSize)
+          main <- pool(config, config.maxPoolSize, minimumIdle = None)
           // Lease operations get their own connections: a heartbeat that queued behind node
           // commits on a busy pool would be read as a lost lease and stop a healthy run. Size it
           // to the number of gate-bearing runs a process executes at once; a renewal that cannot
           // get a connection within the fence is an `Unconfirmed` stop.
-          lease <- pool(config, config.leasePoolSize)
+          // one idle connection is enough: lease calls are infrequent, and Hikari would otherwise
+          // open the whole pool up front, which adds up when many stores start at once
+          lease <- pool(config, config.leasePoolSize, minimumIdle = Some(1))
           store <- make(main, lease)
         yield store
     )
@@ -649,7 +651,11 @@ object PostgresStore:
     val store = new PostgresStore(ds, leaseDs)
     store.migrate.as(store)
 
-  private def pool(config: PostgresConfig, size: Int): ZIO[Scope, StoreError, HikariDataSource] =
+  private def pool(
+      config: PostgresConfig,
+      size: Int,
+      minimumIdle: Option[Int]
+  ): ZIO[Scope, StoreError, HikariDataSource] =
     ZIO.acquireRelease(
       ZIO
         .attemptBlocking {
@@ -658,6 +664,7 @@ object PostgresStore:
           hc.setUsername(config.user)
           hc.setPassword(config.password)
           hc.setMaximumPoolSize(size)
+          minimumIdle.foreach(n => hc.setMinimumIdle(math.min(n, size)))
           new HikariDataSource(hc)
         }
         .mapError(t => StoreError.Backend(s"could not open connection pool: ${t.getMessage}"))
