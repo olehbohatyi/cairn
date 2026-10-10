@@ -165,7 +165,7 @@ object PostgresLeasePoolSpec extends ZIOSpecDefault:
           store <- openWith(c, main = 4, lease = 2)
           run = RunId("real-lease")
           // a 2 s lease renewed every 0.67 s, held by a node that takes 3.5 s
-          config = RunLease.of(lease = 2.seconds).toOption.get
+          config = RunLease.of(lease = 2.seconds, allowShortLease = true).toOption.get
           node: Node[Any, String, Int, Int] = Node.Gate(
             NodeId("g"),
             Node.Effect[Any, String, Int, Int](
@@ -197,7 +197,7 @@ object PostgresLeasePoolSpec extends ZIOSpecDefault:
           c <- ZIO.service[PostgreSQLContainer]
           store <- openWith(c, main = 2, lease = 2)
           run = RunId("wide")
-          config = RunLease.of(lease = 2.seconds).toOption.get
+          config = RunLease.of(lease = 2.seconds, allowShortLease = true).toOption.get
           branch = (i: Int) =>
             Node.Effect[Any, String, Int, Int](
               NodeId(s"b$i"),

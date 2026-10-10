@@ -34,11 +34,20 @@ final case class RunLease private (
 object RunLease:
 
   /**
+   * The shortest lease `of` accepts without `allowShortLease`. The renewal interval is a third of
+   * it, 1 s, against a worst measured `renewRun` round trip of 308 ms.
+   */
+  val MinLease: Duration = 3.seconds
+
+  /**
    * Defaults: a lease of 30 s renewed every third of it, stopping a sixth before the deadline, with
    * release and the claim each bounded by the renewal interval. Rejects a non-positive lease, a
    * blank holder, a renewal interval at or above half the lease, a non-positive margin, and a
    * margin that leaves no room for two renewal rounds (`2 * renewEvery` must be less than
-   * `lease - margin`).
+   * `lease - margin`), and a lease under [[MinLease]] unless `allowShortLease` is set: with the
+   * default ratios a renewal is sent every third of the lease and abandoned after that long, and a
+   * `renewRun` round trip of up to 308 ms was measured on an idle local Postgres (tick lateness up
+   * to 51 ms), so a 500 ms lease false-stopped healthy runs. See CLAUDE.md, "The lease floor".
    */
   def of(
       lease: Duration = 30.seconds,
@@ -46,13 +55,19 @@ object RunLease:
       renewEvery: Option[Duration] = None,
       margin: Option[Duration] = None,
       releaseTimeout: Option[Duration] = None,
-      claimTimeout: Option[Duration] = None
+      claimTimeout: Option[Duration] = None,
+      allowShortLease: Boolean = false
   ): Either[String, RunLease] =
     val every = renewEvery.getOrElse(lease.dividedBy(3))
     val back = margin.getOrElse(lease.dividedBy(6))
     val release = releaseTimeout.getOrElse(every)
     val claim = claimTimeout.getOrElse(every)
     if lease.isZero || lease.isNegative then Left("a lease must be positive")
+    else if !allowShortLease && lease.compareTo(MinLease) < 0 then
+      Left(
+        s"a lease under ${MinLease.getSeconds} s is within measured scheduling noise and " +
+          "stops healthy runs; pass allowShortLease = true to accept that"
+      )
     else if holder.isBlank then Left("a lease holder must not be blank")
     else if every.isZero || every.isNegative then Left("the renewal interval must be positive")
     else if every.multipliedBy(2).compareTo(lease) >= 0 then
