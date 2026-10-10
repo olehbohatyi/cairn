@@ -8,6 +8,7 @@ rerun, not trusted: the numbers in `CLAUDE.md` came from one machine, one contai
 | File | What it measures |
 |---|---|
 | `StallMeasurement.scala` | A lease holder's behaviour under late, hung and healthy renewals, against a claimer polling for the lease; and the cost of `renewRun` on the lease pool. |
+| `NoiseMeasurement.scala` | Tick lateness and `renewRun` round trip, idle and under load (the basis of the lease floor); the parts of a hung-renewal stop; a burst of new connections with and without `sslmode=disable`. |
 | `GateRaces.scala` | The gate and lease race pairs, 5000 each (1000 where a lease must expire), both orders sampled with 1 to 8 ms of jitter. |
 | `results/` | The `STALL`, `RACE` and `RENEWCOST` lines from the runs quoted in `CLAUDE.md`, each with a header saying which tree and harness version produced it. |
 | `results/older/` | Raw outputs of earlier measurements (graph guard cost, rebind and adopt races, resume cost). **Their harnesses were not kept**; only the outputs are. |

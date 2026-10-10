@@ -1,0 +1,17 @@
+# Run at 75fd425 (main code) plus the uncommitted RunLease floor; harness: NoiseMeasurement.scala (CPU-burn loop made interruptible after the first run hung).
+# Idle lines and the DECOMP/SSLBURST lines are from the first run; the loaded lines and the second idle pair from the rerun. Two idle pairs differ: max tick lateness 22.1 vs 50.6 ms, max renewRun rtt 36.5 vs 307.9 ms.
+run1 DECOMP bind+claim-sent median=5.0 min=4.0 max=6.7 ms
+run1 DECOMP claim-roundtrip median=2.8 min=2.2 max=5.9 ms
+run1 DECOMP first-renewal-sent median=172.3 min=170.9 max=178.5 ms
+run1 DECOMP node-interrupted median=420.9 min=418.7 max=422.3 ms
+run1 DECOMP release-end median=424.2 min=421.7 max=442.9 ms
+run1 DECOMP release-start median=421.6 min=419.4 max=422.8 ms
+run1 DECOMP returned median=424.3 min=421.9 max=443.1 ms
+run1 NOISE renewRun-roundtrip idle n=300 p50=4.2 p99=21.1 max=36.5 ms
+run1 NOISE tick-lateness idle n=300 p50=8.4 p99=12.0 max=22.1 ms
+run1 SSLBURST default-sslmode opens=96 failed=0 kinds=List()
+run1 SSLBURST sslmode=disable opens=96 failed=0 kinds=List()
+run2 NOISE tick-lateness idle n=300 p50=4.2 p99=6.1 max=50.6 ms
+run2 NOISE renewRun-roundtrip idle n=300 p50=4.1 p99=30.0 max=307.9 ms
+run2 NOISE tick-lateness loaded n=300 p50=2.0 p99=5.1 max=5.7 ms
+run2 NOISE renewRun-roundtrip loaded n=300 p50=2.6 p99=168.2 max=230.4 ms

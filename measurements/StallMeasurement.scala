@@ -74,7 +74,8 @@ object StallMeasurement extends ZIOSpecDefault:
         lease = L,
         renewEvery = Some(167.millis),
         margin = Some(83.millis),
-        releaseTimeout = Some(167.millis)
+        releaseTimeout = Some(167.millis),
+        allowShortLease = true
       )
       .toOption
       .get
