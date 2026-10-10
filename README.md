@@ -35,6 +35,10 @@ libraryDependencies ++= Seq(
 )
 ```
 
+This is the target API, not what is built. The builder (`Graph[...]`, `.node`,
+`.fanOut`, `.approvalGate`, `.withBudget`, `.withCheckpoints`) does not exist yet;
+"What exists today" below is the API you can call now.
+
 ```scala
 import cairn.*
 
@@ -71,8 +75,8 @@ other than an explicit pass is a failure. There is no path to success that
 bypasses a verifier.
 
 `.approvalGate` — the run *stops*. No thread, no fiber, no memory held; state is
-on disk. `Graph.resume(runId, Approval.Granted)` continues from that node when
-the human decides, days later if necessary.
+on disk. A human decision continues it from that node, days later if necessary
+(today: `Interpreter.resume`, below).
 
 `.withBudget` — the run aborts at the ceiling. `BudgetExceeded` is a case in the
 error channel, so the compiler makes you handle it. The ceiling is in the
@@ -82,6 +86,49 @@ currency conversion.
 `.withCheckpoints` — state is committed after every node. Crash at `estimate`
 and a restart picks up there; `extract` and `fraud` are not re-run and not
 re-billed.
+
+## What exists today
+
+Nodes are built directly; `Interpreter.runOrSuspend` returns `Left(Suspended)` at a held gate and
+`Interpreter.resume` records a decision and runs again. This snippet is compiled by
+`ReadmeApiSpec`.
+
+```scala
+val estimate = Node.Effect[Any, String, Int, Int](NodeId("estimate"), i => ZIO.succeed(i * 100), summon)
+val approve = Node.Gate(NodeId("approve"), estimate, _ > 5000)
+val pay = Node.Effect[Any, String, Int, Int](NodeId("pay"), i => ZIO.succeed(i), summon)
+val claim: Node[Any, String, Int, Int] = Node.Seq(NodeId("claim"), approve, pay)
+
+// first call: Left(Suspended(runId, pending)) once `approve` holds. The RunId comes from the
+// request's identity, never from a random UUID.
+RunLease.within(RunLease.default)(Interpreter.runOrSuspend(claim, 80, RunId("claim-1")))
+
+// later, when a human decides:
+for
+  listed <- GateDecisions.pending(runId)
+  gate <- listed match
+    case PendingResult.Listed(live, _) => ZIO.succeed(live.head)
+    case PendingResult.RunNotBound => ZIO.dieMessage("not bound")
+  resumed <- Interpreter.resume(claim, request, runId, gate, Decision.Grant, "alice", None)
+yield resumed
+```
+
+`resume` returns a `Resumed`, and its cases matter. `Ran` is the run's own outcome (finished, or held
+at the next gate). `NotApplied` means the decision was refused and nothing ran (the opposite of one
+already made, a missing gate, an unbound run). `DecidedButBusy` and `DecidedButFailed` mean the
+decision **is recorded** but the run did not complete: another process holds the run, or the run
+failed. Never answer either with the opposite decision; repeat the same call, which continues from
+the checkpoints. The error channel is only for a failed decide step, where the decision may or may not
+have been recorded; repeat the call then too.
+
+A graph with a `Gate` takes a lease on its run while it executes, renewed by a heartbeat, so a second
+process resuming the same run does not execute and bill the same nodes at once. Configure it with
+`RunLease.within(RunLease.of(lease = ...).toOption.get)`. A lease under 3 s is refused unless
+`allowShortLease = true`: renewals sent every third of the lease were measured to miss on a loopback
+Postgres at 500 ms. A holder that loses its lease stops itself before the lease expires, but a node
+already running finishes first, so two holders can briefly overlap; checkpoints are write-once, so the
+state stays consistent, and the cost is a node run (and billed) twice. That is what the idempotency
+key is for. `RunBusy.mayHavePartlyRun` says which of the two situations a busy run is in.
 
 ## When not to use cairn
 
