@@ -94,23 +94,32 @@ Nodes are built directly; `Interpreter.runOrSuspend` returns `Left(Suspended)` a
 `ReadmeApiSpec`.
 
 ```scala
-val estimate = Node.Effect[Any, String, Int, Int](NodeId("estimate"), i => ZIO.succeed(i * 100), summon)
+val estimate =
+  Node.Effect[Any, String, Int, Int](NodeId("estimate"), i => ZIO.succeed(i * 100), summon)
 val approve = Node.Gate(NodeId("approve"), estimate, _ > 5000)
 val pay = Node.Effect[Any, String, Int, Int](NodeId("pay"), i => ZIO.succeed(i), summon)
 val claim: Node[Any, String, Int, Int] = Node.Seq(NodeId("claim"), approve, pay)
 
 // first call: Left(Suspended(runId, pending)) once `approve` holds. The RunId comes from the
 // request's identity, never from a random UUID.
-RunLease.within(RunLease.default)(Interpreter.runOrSuspend(claim, 80, RunId("claim-1")))
+def firstRun(
+    runId: RunId,
+    request: Int
+): ZIO[CheckpointStore, GraphError[String], Either[Suspended, Int]] =
+  RunLease.within(RunLease.default)(Interpreter.runOrSuspend(claim, request, runId))
 
 // later, when a human decides:
-for
-  listed <- GateDecisions.pending(runId)
-  gate <- listed match
-    case PendingResult.Listed(live, _) => ZIO.succeed(live.head)
-    case PendingResult.RunNotBound => ZIO.dieMessage("not bound")
-  resumed <- Interpreter.resume(claim, request, runId, gate, Decision.Grant, "alice", None)
-yield resumed
+def decideLater(
+    runId: RunId,
+    request: Int
+): ZIO[CheckpointStore, StoreError | GraphError[String], Resumed[String, Int]] =
+  for
+    listed <- GateDecisions.pending(runId)
+    gate <- listed match
+      case PendingResult.Listed(live, _) => ZIO.succeed(live.head)
+      case PendingResult.RunNotBound => ZIO.dieMessage("not bound")
+    resumed <- Interpreter.resume(claim, request, runId, gate, Decision.Grant, "alice", None)
+  yield resumed
 ```
 
 `resume` returns a `Resumed`, and its cases matter. `Ran` is the run's own outcome (finished, or held
@@ -124,8 +133,10 @@ have been recorded; repeat the call then too.
 A graph with a `Gate` takes a lease on its run while it executes, renewed by a heartbeat, so a second
 process resuming the same run does not execute and bill the same nodes at once. Configure it with
 `RunLease.within(RunLease.of(lease = ...).toOption.get)`. A lease under 3 s is refused unless
-`allowShortLease = true`: renewals sent every third of the lease were measured to miss on a loopback
-Postgres at 500 ms. A holder that loses its lease stops itself before the lease expires, but a node
+`allowShortLease = true`: a 500 ms lease false-stopped a healthy run on a loopback Postgres, and a
+round trip of 308 ms was seen. The heartbeat runs on ZIO's default executor, so a node that burns CPU
+without yielding on every core can starve it, which would stop the run as a lost lease (not tried
+with a leased run). A holder that loses its lease stops itself before the lease expires, but a node
 already running finishes first, so two holders can briefly overlap; checkpoints are write-once, so the
 state stays consistent, and the cost is a node run (and billed) twice. That is what the idempotency
 key is for. `RunBusy.mayHavePartlyRun` says which of the two situations a busy run is in.

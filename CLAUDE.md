@@ -1475,41 +1475,67 @@ Recorded at the code that would change, not just here.
     nobody holds a token for: the daemon releases it, and expiry covers a lost
     release. The lease pool also has a JDBC `socketTimeout`
     (`PostgresConfig.leaseSocketTimeoutSeconds`, default 20, refused below 1), so the
-    abandoned call frees its connection instead of holding it. Tested against a
-    paused container (`docker pause`) and with mutations on the timeout, the late
+    abandoned call frees its connection instead of holding it. The two bounds
+    are different and the order matters: the default `claimTimeout` is the renewal
+    interval, 10 s, and the socket timeout is 20 s, so a claim that times out at
+    10 s leaves its daemon holding a lease-pool connection for up to 10 s more,
+    until the socket gives up. With the default pool of 4, four such hung claims
+    in that window occupy every lease connection, and a heartbeat that needs one
+    waits (an `Unconfirmed` stop if it waits past the fence). Raising
+    `claimTimeout` past the socket timeout would make the claim bound meaningless;
+    the two are not validated against each other. Tested against a paused
+    container (`docker pause`) and with mutations on the timeout, the late
     release, the socket timeout and its validation.
-  - The lease floor. `RunLease.of` refuses a lease under `RunLease.MinLease` (3 s)
-    unless `allowShortLease = true`. Basis, measured
-    (`measurements/results/noise-and-decomposition.txt`, 300 samples each, local
-    `postgres:16-alpine`): tick lateness of a 167 ms sleep, idle, p99 12.0 and max
-    22.1 ms in one run and p99 6.1 and max 50.6 ms in the next; `renewRun` round
-    trip, idle, p99 21.1 and max 36.5 ms, then p99 30.0 and max 307.9 ms. Under 4
-    busy-loop threads and 8 committing fibers: lateness p99 5.1, max 5.7 ms (no
-    worse than idle, so that load does not starve the scheduler here), round trip
-    p99 168.2 and max 230.4 ms. The two idle runs differ by an order of magnitude
-    in their maxima, so these are maxima of single runs and not bounds. The renewal
-    interval is a third of the lease and a renewal is abandoned after it, so the
-    floor is where that interval is about three times the largest round trip seen
-    (308 ms): 1 s, a 3 s lease. The fence margin, a sixth, is 500 ms there, ten
-    times the worst lateness. This guards against the configuration that
-    false-stopped healthy runs here and is not a proof that 3 s is safe elsewhere:
-    the numbers come from a loopback container, and a remote database adds its own
-    round trip. Tests and the stall harness opt in with `allowShortLease`.
+  - The lease floor, a stopgap. `RunLease.of` refuses a lease under
+    `RunLease.MinLease` (3 s) unless `allowShortLease = true`. Basis
+    (`measurements/results/noise-and-decomposition.txt`, 300 samples per line,
+    loopback `postgres:16-alpine`, 4 cores). Tick lateness of a 167 ms sleep, maximum
+    over each run: idle 22.1, 50.6, 6.6 and 8.1 ms in four runs. `renewRun` round
+    trip, idle, maximum: 36.5, 307.9, 11.0 and 32.8 ms. The two idle maxima that
+    drove the floor, 50.6 and 307.9, came from the same run; the other three runs
+    are an order of magnitude lower, so the maxima are noise-floor events of a
+    shared laptop and not bounds. Load, and what it did and did not test. The first
+    loaded run (max lateness 5.7 ms, round trip 230.4 ms) burned CPU with
+    `attemptBlockingInterrupt`, which runs on the blocking pool, while the
+    heartbeat's ticks run on the default executor: it never competed with them, and
+    "load did not worsen tick lateness" was a statement about a load that did not
+    touch the thing measured. Redone with the burn on the default executor (a
+    `ZIO.succeed` spin of 50 ms slices, 8 committing fibers): with 3 burners on 4
+    cores, lateness p99 10.2 and max 56.9 ms, round trip p99 39.4 and max 134.0 ms
+    (idle in that run: 8.1 and 32.8); with 4 burners on 4 cores the measuring
+    fibers were starved as well and the loaded condition had not finished after 48
+    minutes, so it was killed. That last case is the documented limit (a saturated
+    default executor starves the heartbeat, which would read as `Unconfirmed`): the
+    starvation of the measuring fibers was observed, an `Unconfirmed` stop of a
+    leased run under that load was not tried. The floor: the renewal interval is a third of the
+    lease and a renewal is abandoned after it, so a 3 s lease gives 1 s against the
+    largest round trip seen, 307.9 ms (3.2 times), and a 500 ms margin against the
+    largest lateness seen, 56.9 ms (8.8 times). Those ratios are a judgement and not
+    a derivation; nothing proves 3 s is safe on another machine, under a worse load,
+    or against a remote database, whose own round trip is not in these numbers.
   - Deploy consequence. A bump of `Fingerprint.Version` makes every suspended run
     undecidable: `GateDecisions.decide` and `pending` fail with
     `GraphMismatch(FormatChanged)` until the run is rebound, consistent with the
     guard's policy for any stored text of another version.
   - Verified. Counts, taken with `sbt "<module>/testOnly cairn.*"` (the plain `test` task
-    printed one summary line here that was not the module's total and is not used):
-    core 70, storeMemory 137, storePostgres 229, 0 failed in each. From the figures
-    reported before the lease work (core 63, storeMemory 107, storePostgres 221):
-    core +7 (`RunLeaseSpec` 5, the claim timeout 1, the floor 1); storeMemory +30
-    (`LeaseRunSpec` 24, `ResumeSpec` 7 to 11, `GateDecisionsSpec` 7 to 8,
-    `OverlapSpec` 1); storePostgres +8 (`PostgresLeasePoolSpec` 6, and the contract's
-    takeover-then-release test, which `storePostgres` runs once against each store,
-    so a contract test adds 2 there and nothing in storeMemory; the 3b `Gone` fix
-    added the same one). Earlier figures in this file (132 and 133 for storeMemory,
-    227 for storePostgres) were the totals at those commits.
+    printed one summary line here that was not the module's total and is not used).
+    At HEAD, 0 failed in each: core 70, storeMemory 139, storePostgres 229. By
+    commit, measured by running each: storeMemory 132 at `81f3410`, 133 at
+    `6829562` (`OverlapSpec` 1, commit `57b297e`), 137 before `ecc4318`, 139 at
+    HEAD. core 68 and storePostgres 227 are the figures reported at `81f3410`, not
+    re-run there. Itemised, from the last reported figures: core +2, both in
+    `RunLeaseSpec` (5 to 7): the claim-timeout validation (a non-positive timeout is
+    refused, the default is the renewal interval) and the lease floor. storeMemory 133 to 139 (+6): `LeaseRunSpec`
+    22 to 24, the two claim-bound tests ("a claim that never returns..." and "a
+    claim that lands after the timeout..."); `ResumeSpec` 9 to 11: "a failure after
+    the decision is recorded comes back as a value, and the decision stands" and "a
+    failure of the decision step itself stays in the error channel: it may not be
+    recorded"; `ReadmeApiSpec` 0 to 2 (the
+    README snippet and its tie to `README.md`). storePostgres 227 to 229 (+2),
+    both in `PostgresLeasePoolSpec` (4 to 6): the stalled-server socket-timeout
+    test and the socket-timeout validation. The earlier 107 baseline for
+    storeMemory is from before the lease work (`LeaseRunSpec` 22 and its
+    siblings); the older 132 and 133 above are the totals at those commits.
     Thirty-one content mutations, each caught, then six more on the claim bound and
     the lease pool's socket timeout and two on the lease floor, each caught (the
     claim-bound ones are those listed in its bullet). Against `LeaseRunSpec` and
@@ -1584,16 +1610,22 @@ Recorded at the code that would change, not just here.
     expiring with someone taking it while the holder runs. A late response: the
     same stops from N=167 ms up, never a takeover before the stop in any row
     (met). A hung `renewRun`: overlap 0 and exactly one renewal sent (met); the
-    stop at 417 ms: MISSED by 16 to 21 ms, at a median of 433 and 438 ms in two
-    runs, not exactly 417. Decomposed afterwards (`DECOMP` lines, 9 trials after 2
-    warm-ups, medians): bind plus the claim sent at 5.0 ms; the claim round trip
-    2.8; the first renewal sent at 172.3; the node interrupted at 420.9; release
-    started at 421.6 and ended at 424.2; the run returned at 424.3, with a worst
-    return of 443.1. So about 5 ms of bind before the fence's clock starts, the
-    fence at 417 from the claim, and about 3 ms of interrupt, release and return:
-    roughly 429 ms from the start, which accounts for the medians of 433 and 438
-    within the spread. The earlier explanation named only the bind and the release
-    phase without numbers; these are the numbers. A node that blocks uninterruptibly for
+    stop at 417 ms from the claim: two timelines, because two clocks were in use. The
+    earlier runs (medians 433 and 438 ms, so 16 to 21 ms over 417) started their clock
+    before the bind. The decomposition run (`DECOMP` lines, 9 trials after 2
+    warm-ups, medians, clock started before the bind) gives: bind and claim sent at
+    5.0 ms; claim round trip 2.8; first renewal sent at 172.3; node interrupted at
+    420.9; release started 421.6 and ended 424.2; run returned at 424.3 (worst
+    443.1). Measured from the claim being sent, the interrupt went out at about
+    415.9 ms (420.9 - 5.0) against a predicted 417: MET, within about 1 ms. Measured
+    from the start of the run it is 420.9, which is the 417 plus the 5 ms of bind
+    and 0 to 4 ms of scheduling; "missed by 16 to 21 ms" was a statement about the
+    wrong origin plus the release phase, and the earlier text that closed the gap
+    with "429 ms including the bind" double-counted the bind (424.3 already
+    contains it). What stays unexplained: the earlier runs' medians (433, 438) are
+    9 to 14 ms above this run's 424.3 for the same code and the same clock origin.
+    They are different runs, different harness builds and different machine state;
+    nothing here says which, and no test was made. A node that blocks uninterruptibly for
     200 ms from about 370 ms: the run returned at a median of 626 ms, since the
     interrupt waited for the node; the claimer took the lease before the holder
     stopped in 7 of 7; the largest overlap was 112 ms against up to about 117
