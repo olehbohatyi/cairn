@@ -1,0 +1,17 @@
+# Tree: main code of d649c77 (0e9c9cb + renewRun in autocommit; the harness ran before that commit was made, on the same uncommitted code). Corrected harness (claimer starts after the holder's first node; two warm-ups; blocking node lead=7). Overlap metric still read the last node's completion, so the last row's overlapMs=0 is wrong; see run 3.
+STALL healthy outcomes=(Done,6),(Unconfirmed,1) stopMs(median)=1147 overlapMs(max)=0 takeoverBeforeStop=0/7 renewals(median)=6
+STALL late-write N=100ms outcomes=(Done,7) stopMs(median)=1134 overlapMs(max)=0 takeoverBeforeStop=0/7 renewals(median)=6
+STALL late-response N=100ms outcomes=(Done,7) stopMs(median)=1125 overlapMs(max)=0 takeoverBeforeStop=0/7 renewals(median)=6
+STALL late-write N=167ms outcomes=(Unconfirmed,7) stopMs(median)=434 overlapMs(max)=0 takeoverBeforeStop=0/7 renewals(median)=1
+STALL late-response N=167ms outcomes=(Unconfirmed,7) stopMs(median)=434 overlapMs(max)=0 takeoverBeforeStop=0/7 renewals(median)=1
+STALL late-write N=250ms outcomes=(Unconfirmed,7) stopMs(median)=429 overlapMs(max)=0 takeoverBeforeStop=0/7 renewals(median)=1
+STALL late-response N=250ms outcomes=(Unconfirmed,7) stopMs(median)=436 overlapMs(max)=0 takeoverBeforeStop=0/7 renewals(median)=1
+STALL late-write N=333ms outcomes=(Unconfirmed,7) stopMs(median)=429 overlapMs(max)=0 takeoverBeforeStop=0/7 renewals(median)=1
+STALL late-response N=333ms outcomes=(Unconfirmed,7) stopMs(median)=429 overlapMs(max)=0 takeoverBeforeStop=0/7 renewals(median)=1
+STALL late-write N=500ms outcomes=(Unconfirmed,7) stopMs(median)=433 overlapMs(max)=0 takeoverBeforeStop=0/7 renewals(median)=1
+STALL late-response N=500ms outcomes=(Unconfirmed,7) stopMs(median)=434 overlapMs(max)=0 takeoverBeforeStop=0/7 renewals(median)=1
+STALL late-write N=1000ms outcomes=(Unconfirmed,7) stopMs(median)=430 overlapMs(max)=0 takeoverBeforeStop=0/7 renewals(median)=1
+STALL late-response N=1000ms outcomes=(Unconfirmed,7) stopMs(median)=435 overlapMs(max)=0 takeoverBeforeStop=0/7 renewals(median)=1
+STALL hung renewRun outcomes=(Unconfirmed,7) stopMs(median)=433 overlapMs(max)=0 takeoverBeforeStop=0/7 renewals(median)=1
+STALL hung renewRun + uninterruptible 200ms node from ~370ms outcomes=(Unconfirmed,7) stopMs(median)=609 overlapMs(max)=0 takeoverBeforeStop=6/7 renewals(median)=1
+RENEWCOST median=1.07 ms min=0.98 max=1.22 (lease pool, autocommit)

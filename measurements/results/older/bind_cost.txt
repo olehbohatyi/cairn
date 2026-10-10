@@ -1,0 +1,6 @@
+1 node,  with bind    : trials ms/run = 7.80, 6.29, 6.23, 5.13, 5.08, 5.18, 5.62  median 5.62
+1 node,  without bind : trials ms/run = 3.01, 2.67, 2.55, 2.27, 2.14, 2.21, 2.01  median 2.27
+50 nodes, with bind    : trials ms/run = 104.23, 123.62, 116.44, 156.48, 114.57  median 116.44
+50 nodes, without bind : trials ms/run = 96.07, 146.27, 133.54, 125.94, 110.90  median 125.94
+Fingerprint.of, 50 nodes: 371.6 us per call
+Fingerprint.of, 1 node  : 0.8 us per call

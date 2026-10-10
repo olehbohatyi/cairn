@@ -1,0 +1,12 @@
+# Same harness with the per-run lock on evaluateGate and decideGate (the shipped code at that point). All eleven measurements: 0 anomalies.
+RACE R1 decide-vs-decide n=5000 anomalies=0 orders=(A-won,2555) (B-won,2445)
+RACE R2 decide-vs-delete n=5000 anomalies=0 orders=(Decided,2533) (NoSuchGate,2467)
+RACE R3 decide-vs-claim n=5000 anomalies=0 orders=(independent,5000)
+RACE R4a claim-vs-claim fresh n=5000 anomalies=0 orders=(A-won,2558) (B-won,2442)
+RACE R4b claim-vs-claim over an expired lease n=1000 anomalies=0 orders=(A-won,506) (B-won,494)
+RACE R6 evaluate-vs-delete n=5000 anomalies=0 orders=(delete-first(row kept),2555) (evaluate-first,2445)
+RACE R7 evaluate-vs-evaluate n=5000 anomalies=0 orders=(not-required-won,2472) (required-won,2528)
+RACE R8 evaluate-vs-decide n=5000 anomalies=0 orders=(Decided/final=Some(Granted),2485) (NoSuchGate/final=Some(Pending),2515)
+RACE R9 renew-vs-takeover of an expired lease n=1000 anomalies=0 orders=(claim-first,357) (renew-first,643)
+RACE R10 delete-vs-claim n=5000 anomalies=0 orders=(claim-first,3915) (delete-first,1085)
+RACE R11 delete-vs-renew n=5000 anomalies=0 orders=(delete-first,861) (renew-first,4139)

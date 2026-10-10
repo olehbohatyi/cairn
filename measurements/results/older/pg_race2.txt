@@ -1,0 +1,4 @@
+delete-vs-bind: 10081 x bind=Existing(old) bound=None checkpoints=0
+delete-vs-bind: 9919 x bind=Fresh bound=Some(new) checkpoints=0
+commit-vs-bind: 1999 x bind=Orphaned bound=None checkpoints=1
+commit-vs-bind: 1 x bind=Fresh bound=Some(fp) checkpoints=1

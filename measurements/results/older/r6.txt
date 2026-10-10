@@ -1,0 +1,2 @@
+R6 rebind-vs-run: 2977 x run=GraphMismatch rebind=Rebound nodesRan=0 bindingIsB=true
+R6 rebind-vs-run: 23 x run=Right rebind=Rebound nodesRan=2 bindingIsB=true

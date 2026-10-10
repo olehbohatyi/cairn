@@ -1,0 +1,4 @@
+# Tree: main code of d649c77. Overlap = claimer's acquire to the holder's return (the metric used in CLAUDE.md for the blocking-node row). Only the two hung rows and the cost were rerun.
+STALL hung renewRun outcomes=(Unconfirmed,7) stopMs(median)=438 overlapMs(max)=0 takeoverBeforeStop=0/7 renewals(median)=1
+STALL hung renewRun + uninterruptible 200ms node from ~370ms outcomes=(Unconfirmed,7) stopMs(median)=626 overlapMs(max)=112 takeoverBeforeStop=7/7 renewals(median)=1
+RENEWCOST median=1.26 ms min=1.15 max=1.46 (lease pool, autocommit)

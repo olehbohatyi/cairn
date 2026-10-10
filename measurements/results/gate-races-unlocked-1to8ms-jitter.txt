@@ -1,0 +1,12 @@
+# Same, 1 to 8 ms jitter. This is the table CLAUDE.md quotes for the unlocked rates; R8 shows the 699 anomalies.
+RACE R1 decide-vs-decide n=5000 anomalies=0 orders=(A-won,2537) (B-won,2463)
+RACE R2 decide-vs-delete n=5000 anomalies=0 orders=(Decided,3970) (NoSuchGate,1030)
+RACE R3 decide-vs-claim n=5000 anomalies=0 orders=(independent,5000)
+RACE R4a claim-vs-claim fresh n=5000 anomalies=0 orders=(A-won,2533) (B-won,2467)
+RACE R4b claim-vs-claim over an expired lease n=1000 anomalies=0 orders=(A-won,521) (B-won,479)
+RACE R6 evaluate-vs-delete n=5000 anomalies=0 orders=(delete-first(row kept),1259) (evaluate-first,3741)
+RACE R7 evaluate-vs-evaluate n=5000 anomalies=0 orders=(not-required-won,2479) (required-won,2521)
+RACE R8 evaluate-vs-decide n=5000 anomalies=699 orders=(AlreadyDecided(Pending)/final=Some(Pending),699) (Decided/final=Some(Granted),1570) (NoSuchGate/final=Some(Pending),2731)
+RACE R9 renew-vs-takeover of an expired lease n=1000 anomalies=0 orders=(claim-first,359) (renew-first,641)
+RACE R10 delete-vs-claim n=5000 anomalies=0 orders=(claim-first,4019) (delete-first,981)
+RACE R11 delete-vs-renew n=5000 anomalies=0 orders=(delete-first,758) (renew-first,4242)

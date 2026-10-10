@@ -1,0 +1,10 @@
+R1 rebind-vs-delete: 2507 x rebind=Rebound bound=false checkpoints=0 history=1
+R1 rebind-vs-delete: 2493 x rebind=Stale(None) bound=false checkpoints=0 history=0
+R2 two-rebinds: 2580 x first=Stale(Some(Bound(c,None))) second=Rebound bound=Some(Bound(c,None)) history=1
+R2 two-rebinds: 2420 x first=Rebound second=Stale(Some(Bound(b,None))) bound=Some(Bound(b,None)) history=1
+R3 rebind-vs-bind: 2517 x rebind=Rebound bind=Existing(Bound(a,None)) bound=Some(Bound(b,None)) history=1
+R3 rebind-vs-bind: 2483 x rebind=Rebound bind=Existing(Bound(b,None)) bound=Some(Bound(b,None)) history=1
+R4 adopt-vs-bind: 2506 x adopt=Adopted bind=Existing(Bound(b,None)) bound=Some(Bound(b,None)) history=1
+R4 adopt-vs-bind: 2494 x adopt=Adopted bind=Orphaned bound=Some(Bound(b,None)) history=1
+R5 adopt-vs-delete: 2511 x adopt=Adopted bound=false checkpoints=0 history=1
+R5 adopt-vs-delete: 2489 x adopt=NotOrphaned(None) bound=false checkpoints=0 history=0

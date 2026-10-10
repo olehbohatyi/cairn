@@ -1,0 +1,12 @@
+# Gate and lease races, NO lock on evaluateGate/decideGate, 1 ms jitter on one side in two of three runs. Tree: the gate store as first written (before e632bda). The no-jitter R8 counts quoted in CLAUDE.md (1777, 1694, 1750 of 5000) were printed in the session and not saved.
+RACE R1 decide-vs-decide n=5000 anomalies=0 orders=(A-won,2500) (B-won,2500)
+RACE R2 decide-vs-delete n=5000 anomalies=0 orders=(Decided,4999) (NoSuchGate,1)
+RACE R3 decide-vs-claim n=5000 anomalies=0 orders=(independent,5000)
+RACE R4a claim-vs-claim fresh n=5000 anomalies=0 orders=(A-won,2458) (B-won,2542)
+RACE R4b claim-vs-claim over an expired lease n=1000 anomalies=0 orders=(A-won,473) (B-won,527)
+RACE R6 evaluate-vs-delete n=5000 anomalies=0 orders=(evaluate-first,5000)
+RACE R7 evaluate-vs-evaluate n=5000 anomalies=0 orders=(not-required-won,2459) (required-won,2541)
+RACE R8 evaluate-vs-decide n=5000 anomalies=1173 orders=(AlreadyDecided(Pending)/final=Some(Pending),1173) (Decided/final=Some(Granted),1085) (NoSuchGate/final=Some(Pending),2742)
+RACE R9 renew-vs-takeover of an expired lease n=1000 anomalies=0 orders=(claim-first,243) (renew-first,757)
+RACE R10 delete-vs-claim n=5000 anomalies=0 orders=(claim-first,5000)
+RACE R11 delete-vs-renew n=5000 anomalies=0 orders=(renew-first,5000)

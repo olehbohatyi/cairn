@@ -1,0 +1,12 @@
+# RERUN of measurements/GateRaces.scala against the current code (HEAD 81f3410), with the per-run lock on evaluateGate and decideGate.
+RACE R1 decide-vs-decide n=5000 anomalies=0 orders=(A-won,2557) (B-won,2443)
+RACE R2 decide-vs-delete n=5000 anomalies=0 orders=(Decided,2485) (NoSuchGate,2515)
+RACE R3 decide-vs-claim n=5000 anomalies=0 orders=(independent,5000)
+RACE R4a claim-vs-claim fresh n=5000 anomalies=0 orders=(A-won,2535) (B-won,2465)
+RACE R4b claim-vs-claim over an expired lease n=1000 anomalies=0 orders=(A-won,518) (B-won,482)
+RACE R6 evaluate-vs-delete n=5000 anomalies=0 orders=(delete-first(row kept),2525) (evaluate-first,2475)
+RACE R7 evaluate-vs-evaluate n=5000 anomalies=0 orders=(not-required-won,2446) (required-won,2554)
+RACE R8 evaluate-vs-decide n=5000 anomalies=0 orders=(Decided/final=Some(Granted),2520) (NoSuchGate/final=Some(Pending),2480)
+RACE R9 renew-vs-takeover of an expired lease n=1000 anomalies=0 orders=(claim-first,402) (renew-first,598)
+RACE R10 delete-vs-claim n=5000 anomalies=0 orders=(claim-first,4012) (delete-first,988)
+RACE R11 delete-vs-renew n=5000 anomalies=0 orders=(delete-first,749) (renew-first,4251)

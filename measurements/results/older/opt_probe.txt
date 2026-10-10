@@ -1,0 +1,5 @@
+Some(3): Option[Int] -> Option[Option[Int]]  : FAILS: Failed to cast Primitive(3,int) to schema Optional(Primitive(int,Chunk()),Chunk(
+None   : Option[Int] -> Option[Option[Int]]  : decodes -> None
+Some(Some(3)): nested -> Option[Int]         : FAILS: Failed to cast SomeValue(Primitive(3,int)) to schema Primitive(int,Chunk())
+Some(None)  : nested -> Option[Int]          : FAILS: Failed to cast NoneValue to schema Primitive(int,Chunk())
+Some(3): Option[Int] -> Int                  : FAILS: Failed to cast SomeValue(Primitive(3,int)) to schema Primitive(int,Chunk())
