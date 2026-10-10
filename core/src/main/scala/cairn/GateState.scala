@@ -70,9 +70,9 @@ enum Renewal:
   case Renewed
 
   /**
-   * The token no longer names the lease. `current` is the lease that exists now, read in the same
-   * transaction as the failed renewal: `Some` when someone else took it over (the caller is told
-   * who), `None` when there is none, because it was released or deleted with the run. A holder it
-   * names is a point-in-time reading, not a guarantee that it still holds.
+   * The token no longer names the lease. `current` is the lease that exists now, read right after
+   * the failed renewal on the same connection: `Some` when someone else took it over (the caller is
+   * told who), `None` when there is none, because it was released or deleted with the run. A holder
+   * it names is a point-in-time reading, not a guarantee that it still holds.
    */
   case Lost(current: Option[LeaseHolder])
