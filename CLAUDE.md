@@ -1341,88 +1341,154 @@ Recorded at the code that would change, not just here.
     the rebind test, since the key/segments check refuses the other fabricated
     positions first.
   - Built in step 3c: a run whose graph has a `Gate` (found by `Path.walk`, not by
-    the stored text) takes the run's lease, in this order: bind, claim, run, stop the
-    heartbeat, release. A graph the bind refuses never takes a lease; a held run, a
-    failed run and an interrupted run all release; a gate-free graph never claims.
-    `RunBusy` is the failure when the lease is already held. `RunLease` (validated at
-    construction, ambient through `RunLease.within` like `Budget.within`) defaults to
-    a lease of 30 s renewed every 10 s, stopping 5 s before the deadline, a random
-    per-process holder name that is informational, and a release bounded by the
-    renewal interval. The renewal interval must be under half the lease, and two
-    renewal rounds must fit before the deadline.
-  - The fence. Each renewal is stamped with the holder's monotonic clock when it is
-    sent, and a renewal confirmed by the store moves the last-confirmed stamp to that
-    send time, never to the time the reply came back: the store's expiry is at least
-    that stamp plus the lease, so the stamp is a conservative local deadline. A fence
-    fiber, independent of the renewals, interrupts the run at `lease - margin` after
-    the last confirmed send whether or not a renewal has returned, so a renewal that
-    hangs, or a partition that returns no error at all, cannot keep a run going past
-    its lease. Two consecutive store errors stop the run earlier, with `StoreFailed`;
-    that is an earlier stop and not the guarantee. `Lost` with a holder is `RunBusy`;
-    `Lost` with none is `StoreError.LeaseLost(Gone)`, because the row alone cannot
-    say whether the run was deleted or a takeover finished and released; a fence stop
-    is `LeaseLost(Unconfirmed)`. Ticks are `renewEvery` apart however slow a renewal
-    is, a renewal is abandoned after `renewEvery` (`disconnect` plus a timeout) and
-    only one is in flight at a time, so a hung call holds one connection and not one
-    per tick.
+    the stored text) takes the run's lease, in this order: bind, claim, run, stop
+    the heartbeat, release. The claim and the start of the heartbeat are one
+    uninterruptible `acquire`, so an interrupt cannot land between the store
+    granting a lease and the run being able to release it (a first version claimed
+    outside the acquire and leaked the lease in that window; the test for it
+    failed on that code before the fix). A claim that finds the lease held took
+    nothing, is modelled as `Left`, and releases nothing. A graph the bind refuses
+    never takes a lease; a held run, a failed run and an interrupted run all
+    release; a gate-free graph never claims. `RunBusy` is the failure when the
+    lease is already held. `RunLease` (validated at construction, ambient through
+    `RunLease.within` like `Budget.within`) defaults to a lease of 30 s renewed
+    every 10 s, stopping 5 s before the deadline, a random per-process holder name
+    that is informational and shared by every user of `RunLease.default` in a
+    process, and a release bounded by the renewal interval. The renewal interval
+    must be under half the lease, and two renewal rounds must fit before the
+    deadline.
+  - The fence. Each renewal is stamped with the holder's monotonic clock when it
+    is sent, and a renewal confirmed by the store moves the last-confirmed stamp
+    to that send time, never to the time the reply came back: the store's expiry
+    is at least that stamp plus the lease, so the stamp is a conservative local
+    deadline. A fence fiber, independent of the renewals, sends the interrupt at
+    `lease - margin` after the last confirmed send whether or not a renewal has
+    returned, so a renewal that hangs, or a partition that returns no error at
+    all, cannot stop the interrupt being sent. What it bounds is when the
+    interrupt is sent, not when the run stops: interruption waits for the node
+    that is running, so uninterruptible work runs on to its end (the measurement
+    below shows it), and the fence also needs its fiber scheduled. Two consecutive
+    store errors stop the run earlier, with `StoreFailed`; that is an earlier stop
+    and not the guarantee. The count is consecutive errors: a confirmed renewal
+    resets it, and a renewal that gets no answer in time neither counts nor resets
+    (error, timeout, error is two). `Lost` with a holder is `RunBusy`; `Lost` with
+    none is `StoreError.LeaseLost(Gone)`, because the row alone cannot say whether
+    the run was deleted or a takeover finished and released; a fence stop is
+    `LeaseLost(Unconfirmed)`. Ticks are `renewEvery` apart however slow a renewal
+    is, a renewal is abandoned after `renewEvery` (`disconnect` plus a timeout; an
+    uninterruptible call does not stall the tick, tested) and only one is in
+    flight at a time, so a hung call holds one connection and not one per tick.
   - Limits, stated. The fence assumes the holder's monotonic clock and the store's
-    tick at the same rate; on Linux `nanoTime` may not count a host suspend, so after
-    one the holder cannot see the gap and only its next renewal reveals the loss. A
-    JDBC call under `attemptBlocking` is not interrupted, so a commit already in
-    flight completes (write-once makes that safe) and bounds how fast a run stops. A
-    default executor starved by a node that does CPU work without yielding can starve
-    the heartbeat too, which reads as `Unconfirmed`. A process that is paused whole
-    (a GC or VM freeze) may commit once after its lease expired, before its fence
-    fiber runs. An interrupted in-flight node is re-run, and billed again, by the next
-    holder; the tokens are paid either way. Idempotency keys are a mitigation only
-    for callers who pass them through.
+    tick at the same rate; on Linux `nanoTime` may not count a host suspend, so
+    after one the holder cannot see the gap and only its next renewal reveals the
+    loss. A JDBC call under `attemptBlocking` is not interrupted, so a commit
+    already in flight completes (write-once makes that safe) and bounds how fast a
+    run stops. The claim is itself uninterruptible, so a claim that hangs is
+    bounded only by the driver's connection timeout. A default executor starved by
+    a node that does CPU work without yielding can starve the heartbeat too, which
+    reads as `Unconfirmed`. A process that is paused whole (a GC or VM freeze) may
+    commit once after its lease expired, before its fence fiber runs. An
+    interrupted in-flight node is re-run, and billed again, by the next holder;
+    the tokens are paid either way. Idempotency keys are a mitigation only for
+    callers who pass them through; nothing in cairn forces them to. A 500 ms lease
+    is within scheduling noise on the machine used here (a healthy run
+    false-stopped in 1 of 7 trials, below), which is why the default is 30 s.
   - The lease pool. Claim, renew and release use their own connection pool
-    (`PostgresConfig.leasePoolSize`, default 4, refused below 1), so node commits
-    queueing on a busy main pool cannot starve a heartbeat into a false stop.
-    `delete` runs on the main pool; a renewal racing it waits on the lease row's lock
-    and then reads `Lost`, so both orders are valid. Size it to the number of
-    gate-bearing runs a process executes at once: a renewal that cannot get a
-    connection inside the fence is an `Unconfirmed` stop. Proved by holding every
-    main connection hostage on an advisory lock, showing a plain read cannot get a
-    connection, and requiring claim, renew and release to complete.
-  - Shutdown. The heartbeat is stopped and joined before the lease is released, and
-    the release has its own timeout with its failure ignored, since expiry covers a
-    lost release. The release phase of `acquireRelease` is uninterruptible, where
-    `ZIO#timeout` waits out its own sleep, so the bound is two daemons racing to
-    complete a promise.
+    (`PostgresConfig.leasePoolSize`, default 4, refused below 1, one idle
+    connection kept), so node commits queueing on a busy main pool cannot starve a
+    heartbeat into a false stop. `delete` runs on the main pool; a renewal racing
+    it waits on the lease row's lock and then reads `Lost`, so both orders are
+    valid. Size it to the number of gate-bearing runs a process executes at once:
+    a renewal that cannot get a connection inside the fence is an `Unconfirmed`
+    stop. Proved by holding every main connection hostage on an advisory lock,
+    waiting on the database until two backends are queued, showing a plain read
+    cannot get a connection, and requiring claim, renew and release to complete.
+    Every store now opens two pools, which matters against a server's connection
+    limit: the migration-race test (eight stores at once) hit `too many clients
+    already` until it used small pools.
+  - `renewRun` is an `UPDATE` in autocommit on the lease connection, with the
+    follow-up read of the current holder on the same connection when it matches
+    nothing. A transaction around it tripled the cost, 1.04 to 2.81 ms, and bought
+    nothing, since under `READ COMMITTED` the follow-up read has its own snapshot
+    either way (an earlier version of this text said "the same transaction"; it
+    was neither needed nor true of the guarantee). Measured after the change on
+    real Postgres, one connection, median of 7 trials of 300 calls: 1.07 ms (0.98
+    to 1.22) and, in a second run, 1.26 ms (1.15 to 1.46).
+  - Shutdown. The heartbeat is stopped and joined before the lease is released,
+    and the release has its own timeout with its failure ignored, since expiry
+    covers a lost release. The release phase of `acquireRelease` is
+    uninterruptible, where `ZIO#timeout` waits out its own sleep, so the bound is
+    two daemons racing to complete a promise. A renewal still in flight when the
+    run ends cannot turn the finished run into a failure (tested; the structure
+    guarantees it, since the signal is only read while the body runs).
   - `resume` after a recorded decision. If another process holds the lease the
-    caller gets `Resumed.DecidedButBusy(holder, expiresAt)` as a value, not a
-    failure, because a failure reads like a refusal and a webhook handler might retry
-    it with the opposite decision. The decision stands; retrying the same call later
-    proceeds.
+    caller gets `Resumed.DecidedButBusy(holder, expiresAt, mayHavePartlyRun)` as a
+    value, not a failure, because a failure reads like a refusal and a webhook
+    handler might retry it with the opposite decision. `mayHavePartlyRun` is false
+    when the lease was already held at the claim, so nothing ran, and true when
+    this call took the lease and lost it to a takeover mid-run, after nodes ran;
+    their checkpoints are committed and the next holder replays them. The decision
+    stands; retrying the same call later proceeds.
   - Deploy consequence. A bump of `Fingerprint.Version` makes every suspended run
     undecidable: `GateDecisions.decide` and `pending` fail with
     `GraphMismatch(FormatChanged)` until the run is rebound, consistent with the
     guard's policy for any stored text of another version.
-  - Verified by `LeaseRunSpec` (18, under `TestClock`), `RunLeaseSpec` (5),
-    `ResumeSpec` (8), `PostgresLeasePoolSpec` (4) and the contract. Twenty-two
-    content mutations, each caught: lease not taken; a gate-free graph leased;
-    lease never released, and released only on success; heartbeat never renewing
-    (also against real Postgres); `Lost` ignored with and without a holder; fence
+  - Verified. Counts, from the last reported figure to now: core 63 to 68
+    (`RunLeaseSpec` 5); storeMemory 107 to 132 (`LeaseRunSpec` 22, `ResumeSpec` 7
+    to 9, `GateDecisionsSpec` 7 to 8); storePostgres 221 to 227
+    (`PostgresLeasePoolSpec` 4, and the contract's takeover-then-release test on
+    each store, 2). Twenty-eight content mutations, each caught. Against
+    `LeaseRunSpec` and `ResumeSpec` (23): lease not taken; a gate-free graph
+    leased; lease never released; released only on success; heartbeat never
+    renewing; `Lost` ignored with a holder; `Lost` ignored with none; fence
     removed; fence at the lease and not lease minus margin; fence stamping the
     reply and not the send; no one-in-flight rule; one failure stopping the run;
     three needed; release before the heartbeat stops; cadence stretched by slow
     renewals; the heartbeat started before bind; `DecidedButBusy` turned back into
-    a failure; claim, renew and release each routed to the main pool; the pool size
-    not validated. Two bugs found by the tests while building it: the heartbeat's
-    daemons were forked inside the uninterruptible acquire and so could not be
-    interrupted, and `timeout` inside the release phase.
-  - Stall measurement: criterion and predictions, written before it is run (step 4).
-    Setup: lease 500 ms (renewal 167 ms, margin 83 ms, so the fence is at 417 ms
-    after the last confirmed send), nodes of 50 ms, a second claimer polling every
-    10 ms. Pass criterion: the time a holder keeps executing after the store's
-    lease expired is at most the margin plus uninterruptible work plus one
-    scheduling quantum (taken as 20 ms). Predictions: a late write (the wrapper
-    delays `renewRun` before delegating) by N ms gives no overlap, a false stop once
-    N exceeds the renewal interval (167 ms) because a reply later than that is
-    dropped, and a takeover once N exceeds about 333 ms; a late response (delay
-    after delegating) gives the same false stop and never a takeover, since the
-    store applied the renewal on time; a hung `renewRun` stops the run at 417 ms
-    with overlap 0 and exactly one abandoned call; a node that blocks
-    uninterruptibly for 200 ms overlaps by up to about 117 ms (its end at 617 ms
-    against an expiry at 500 ms), inside the criterion.
+    a failure; the claim moved back outside the acquire; release called when the
+    claim found `Busy`; the tick waiting on the renewal (no timeout on the join);
+    a no-answer renewal resetting the failure count; `DecidedButBusy` always
+    saying nothing ran; always saying something may have. Against
+    `PostgresLeasePoolSpec` (5): claim, renew and release each routed to the main
+    pool; the pool size not validated; the heartbeat never renewing, against real
+    Postgres. Bugs the tests found while building: the heartbeat's daemons were
+    forked inside the uninterruptible acquire and so could not be interrupted;
+    `timeout` inside the release phase; two tests whose timelines I had computed
+    with the wrong renewal interval (`RunLease.of` defaults it to a third of the
+    lease).
+  - Test flakiness found and fixed. Before the fixes 4 of 9 full runs of the
+    Postgres suite failed with one test each: `too many clients already` (the
+    second pool), the driver's SSL probe ("An error occurred while setting up the
+    SSL connection", now skipped for the container, which has no SSL), and the
+    starvation test, whose precondition was a 500 ms sleep and is now a wait on
+    the database for two queued backends. After: 0 of 9 (six runs, then three
+    after the `renewRun` change). Nine clean runs only bound the rate at about a
+    third at 95%, so this is watched and not closed.
+  - Stall measurement (step 4). Predictions were written before the run and are
+    unchanged; the setup and the criterion are as written. Real Postgres, 7 trials
+    per row after two discarded warm-ups. A first run was discarded: its claimer
+    could start before the holder's claim on a cold trial and record a takeover at
+    t=0 (an overlap of 1207 ms, longer than the run), and its blocking node never
+    started, because each node also commits (about 3 ms) so the interrupt landed
+    first. The harness was fixed (the claimer starts after the holder's first
+    node; the blocking node starts earlier; overlap is the claimer's acquire to
+    the holder's return) and rerun. Results against the predictions. A late write:
+    overlap 0 in every row (met); no stop at N=100 ms (7 of 7 finished), a stop in
+    7 of 7 at N=167 ms and every larger N (met: the call also takes about 3 ms, so
+    167 is already past the interval); a takeover once N exceeds about 333 ms:
+    MISSED, 0 of 7 before the holder stopped at 333, 500 and 1000 ms, because the
+    fence stops the holder at about 430 ms and it releases before the lease
+    expires at 500 ms, so a claimer only ever got the lease after the holder had
+    stopped. The prediction confused the lease expiring with someone taking it
+    while the holder runs. A late response: the same stops from N=167 ms up, never
+    a takeover before the stop in any row (met). A hung `renewRun`: overlap 0 and
+    exactly one renewal sent (met); the stop at 417 ms: MISSED by 16 to 21 ms, at
+    a median of 433 and 438 ms in two runs, not exactly 417 (my clock starts
+    before the bind, about 5 ms, and the stop time includes the release phase). A
+    node that blocks uninterruptibly for 200 ms from about 370 ms: the run
+    returned at a median of 626 ms, since the interrupt waited for the node; the
+    claimer took the lease before the holder stopped in 7 of 7; the largest
+    overlap was 112 ms against up to about 117 predicted, inside the criterion of
+    83 + 200 + 20 = 303 ms (met). Not predicted: with a healthy store the run was
+    stopped as `Unconfirmed` in 1 of 7 trials in the final run, the sign of the
+    500 ms lease being too short here.
