@@ -1383,9 +1383,10 @@ Recorded at the code that would change, not just here.
     loss. A JDBC call under `attemptBlocking` is not interrupted, so a commit
     already in flight completes (write-once makes that safe) and bounds how fast a
     run stops. The claim is itself uninterruptible, so it is bounded explicitly:
-    see "The claim is bounded" below. A default executor starved by
-    a node that does CPU work without yielding can starve the heartbeat too, which
-    reads as `Unconfirmed`. A process that is paused whole (a GC or VM freeze) may
+    see "The claim is bounded" below. The heartbeat runs on an executor of its
+    own (see "The heartbeat executor" below), so a node that does CPU work without
+    yielding no longer starves the renewals; it still cannot be stopped by the
+    fence until it yields. A process that is paused whole (a GC or VM freeze) may
     commit once after its lease expired, before its fence fiber runs. An
     interrupted in-flight node is re-run, and billed again, by the next holder;
     the tokens are paid either way. Idempotency keys are a mitigation only for
@@ -1483,9 +1484,42 @@ Recorded at the code that would change, not just here.
     in that window occupy every lease connection, and a heartbeat that needs one
     waits (an `Unconfirmed` stop if it waits past the fence). Raising
     `claimTimeout` past the socket timeout would make the claim bound meaningless;
-    the two are not validated against each other. Tested against a paused
+    `RunLease.of` refuses a `claimTimeout` at or above the lease; the claim timeout and
+    the socket timeout are not validated against each other. Tested against a paused
     container (`docker pause`) and with mutations on the timeout, the late
     release, the socket timeout and its validation.
+  - The heartbeat executor. The renewal loop and the fence run on two daemon threads
+    of their own (`RunLeasing.heartbeatExecutor`), because a node whose CPU work does
+    not yield can occupy every thread of ZIO's default executor, and the noise run
+    that burned every core on it starved the measuring fibers for 48 minutes. With
+    the renewals queued behind the node, a healthy run loses its lease. Evidence
+    (`SaturationSpec`, real clock, 4 cores, lease 900 ms renewed every 250 ms, a node
+    of 4 burners x 40 slices of 50 ms = 2 s, a claimer polling every 20 ms from its
+    own thread): a healthy run completes and the claimer never gets the lease; with
+    the beat and fence back on the default executor the same test fails (3 runs
+    clean with the executor, the mutation caught; moving only the beat back is also
+    caught). Not demonstrated: the fence's own placement, and the placement of the
+    race that acts on the fence's signal. Moving only the fence back, in the hung
+    tests, fails nothing; a variant that also ran the race on the heartbeat executor
+    was built and removed, because moving it back failed nothing either. What the
+    executor does NOT do, measured with renewals hung (lease 1200 ms, margin 200 ms,
+    fence at about 1000 ms): a node that yields between its 50 ms slices was
+    interrupted at 1118 to 1172 ms and the run returned 12 to 21 ms before the
+    claimer got the lease (an overlap of minus 12 to minus 21 ms; the assertion
+    allows plus 100); a node that never yields was interrupted at 2015 to 2026 ms,
+    when its 2 s of work ended, and returned at about 2017 to 2028 ms against a
+    claimer at about 1203 to 1217: an overlap of about 800 ms. That is the limit. A
+    CPU-bound node that does not yield runs past a takeover whatever executor the
+    fence is on, so the overlap bound of the stall measurement holds only for nodes
+    that yield (or block interruptibly); an uninterruptible or non-yielding node
+    extends it by its remaining work, as the 200 ms uninterruptible node did. Cost
+    with no load, one JVM, `InMemoryStore`, 1000 trivial leased runs per trial, 5
+    trials after a warm-up, two measurements per tree
+    (`measurements/LeaseOverhead.scala`): 0.820 and 0.852 ms per run with the
+    dedicated executor, 0.678 and 0.748 ms with the heartbeat on the caller's: about
+    0.1 ms more per leased run, within the spread of two measurements. Claim and
+    release daemons stay on the caller's executor: the claim happens before the
+    work, and the release after it.
   - The lease floor, a stopgap. `RunLease.of` refuses a lease under
     `RunLease.MinLease` (3 s) unless `allowShortLease = true`. Basis
     (`measurements/results/noise-and-decomposition.txt`, 300 samples per line,
@@ -1519,13 +1553,14 @@ Recorded at the code that would change, not just here.
     guard's policy for any stored text of another version.
   - Verified. Counts, taken with `sbt "<module>/testOnly cairn.*"` (the plain `test` task
     printed one summary line here that was not the module's total and is not used).
-    At HEAD, 0 failed in each: core 70, storeMemory 139, storePostgres 229. By
+    At HEAD, 0 failed in each: core 71, storeMemory 142, storePostgres 229 (three full runs of the last, all 229 passed). By
     commit, measured by running each: storeMemory 132 at `81f3410`, 133 at
     `6829562` (`OverlapSpec` 1, commit `57b297e`), 137 before `ecc4318`, 139 at
-    HEAD. core 68 and storePostgres 227 are the figures reported at `81f3410`, not
-    re-run there. Itemised, from the last reported figures: core +2, both in
-    `RunLeaseSpec` (5 to 7): the claim-timeout validation (a non-positive timeout is
-    refused, the default is the renewal interval) and the lease floor. storeMemory 133 to 139 (+6): `LeaseRunSpec`
+    `a5eaca3`, 142 with `SaturationSpec` (3). core 68 and storePostgres 227 are the figures reported at `81f3410`, not
+    re-run there. Itemised, from the last reported figures: core +3, all in
+    `RunLeaseSpec` (5 to 8): the claim-timeout validation (a non-positive timeout is
+    refused, the default is the renewal interval), the lease floor, and a claim
+    timeout at or above the lease being refused. storeMemory 133 to 139 (+6): `LeaseRunSpec`
     22 to 24, the two claim-bound tests ("a claim that never returns..." and "a
     claim that lands after the timeout..."); `ResumeSpec` 9 to 11: "a failure after
     the decision is recorded comes back as a value, and the decision stands" and "a
@@ -1610,22 +1645,20 @@ Recorded at the code that would change, not just here.
     expiring with someone taking it while the holder runs. A late response: the
     same stops from N=167 ms up, never a takeover before the stop in any row
     (met). A hung `renewRun`: overlap 0 and exactly one renewal sent (met); the
-    stop at 417 ms from the claim: two timelines, because two clocks were in use. The
-    earlier runs (medians 433 and 438 ms, so 16 to 21 ms over 417) started their clock
-    before the bind. The decomposition run (`DECOMP` lines, 9 trials after 2
-    warm-ups, medians, clock started before the bind) gives: bind and claim sent at
-    5.0 ms; claim round trip 2.8; first renewal sent at 172.3; node interrupted at
-    420.9; release started 421.6 and ended 424.2; run returned at 424.3 (worst
-    443.1). Measured from the claim being sent, the interrupt went out at about
-    415.9 ms (420.9 - 5.0) against a predicted 417: MET, within about 1 ms. Measured
-    from the start of the run it is 420.9, which is the 417 plus the 5 ms of bind
-    and 0 to 4 ms of scheduling; "missed by 16 to 21 ms" was a statement about the
-    wrong origin plus the release phase, and the earlier text that closed the gap
-    with "429 ms including the bind" double-counted the bind (424.3 already
-    contains it). What stays unexplained: the earlier runs' medians (433, 438) are
-    9 to 14 ms above this run's 424.3 for the same code and the same clock origin.
-    They are different runs, different harness builds and different machine state;
-    nothing here says which, and no test was made. A node that blocks uninterruptibly for
+    stop at 417 ms: MISSED, as recorded: the medians were 433 and 438 ms in two
+    runs, 16 to 21 ms over 417, with the clock started before the bind. That verdict
+    stands and the tally below counts it. A reading made afterwards, kept apart from
+    the verdict: the decomposition run (`DECOMP` lines, 9 trials after 2 warm-ups,
+    medians, clock started before the bind) gives bind and claim sent at 5.0 ms;
+    claim round trip 2.8; first renewal sent at 172.3; node interrupted at 420.9;
+    release started 421.6 and ended 424.2; run returned at 424.3 (worst 443.1).
+    Measured from the claim being sent, the interrupt went out at about 415.9 ms
+    (420.9 - 5.0), within about 1 ms of the 417 predicted, so the fence did what
+    it was predicted to do and the miss was the origin of the clock. The earlier
+    explanation "429 ms including the bind" double-counted the bind (424.3 already
+    contains it) and is withdrawn. Unexplained: the earlier runs' medians (433, 438)
+    are 9 to 14 ms above this run's 424.3 for the same code and clock origin; they
+    were different runs and harness builds, and no test was made. A node that blocks uninterruptibly for
     200 ms from about 370 ms: the run returned at a median of 626 ms, since the
     interrupt waited for the node; the claimer took the lease before the holder
     stopped in 7 of 7; the largest overlap was 112 ms against up to about 117
@@ -1633,7 +1666,10 @@ Recorded at the code that would change, not just here.
     against the last node's completion and a claimer that could start before the
     holder's own claim, which produced an "overlap" of 1207 ms, longer than the run;
     the corrected metric is the claimer's acquire to the holder's return), inside the
-    criterion of 83 + 200 + 20 = 303 ms (met). Not
+    criterion of 83 + 200 + 20 = 303 ms (met). Tally as first recorded: seven
+    predictions, five met (late-write overlap, the false stop above 167 ms, the late
+    response, the hung run's overlap and single call, the uninterruptible node's
+    overlap) and two missed (the takeover above 333 ms, the stop at 417 ms). Not
     predicted: with a healthy store the run was stopped as `Unconfirmed` in 1 of 7
     trials in the first corrected run and in 0 of 7 in the rerun of the
     reconstructed harness, the sign of the 500 ms lease being at the edge of what
