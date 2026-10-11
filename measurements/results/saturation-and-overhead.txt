@@ -1,0 +1,9 @@
+# At the commit that introduced RunLeasing.heartbeatExecutor (uncommitted when run), 4 cores, InMemoryStore, real clock.
+# SaturationSpec (3 runs clean). Timeline(interrupted-at, claimer-acquired-at, run-returned-at) in ms from the start of the run; renewals hung, lease 1200, margin 200:
+SATURATION yielding     Timeline(Some(1118),Some(1140),1127)  Timeline(Some(1167),Some(1189),1175)  (second figure from a later run)
+SATURATION non-yielding Timeline(Some(2015),Some(1203),2017)  Timeline(Some(2026),Some(1209),2028)
+# Mutations (SaturationSpec): beat+fence+race back on the caller's executor: healthy-run test FAILS, the other two pass; beat+fence back: healthy-run test FAILS; beat only back: FAILS; fence only back: all three pass; race only back: all three pass.
+# LeaseOverhead (measurements/LeaseOverhead.scala), ms per trivial leased run, median of 5 trials of 1000 after a warm-up, two measurements per tree:
+OVERHEAD dedicated executor: median=0.820 (min 0.694 max 1.038)   median=0.852 (min 0.706 max 1.084)
+OVERHEAD caller's executor:  median=0.678 (min 0.574 max 0.837)   median=0.748 (min 0.655 max 0.935)
+# Full storePostgres suite at this tree, three runs: 229 passed, 0 failed, each.
