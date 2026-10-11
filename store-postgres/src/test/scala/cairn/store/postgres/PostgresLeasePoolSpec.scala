@@ -125,12 +125,19 @@ object PostgresLeasePoolSpec extends ZIOSpecDefault:
           first <- stored(store.claimRun(run, "pod", 10.seconds))
           id = c.containerId
           docker = c.container.getDockerClient
-          _ <- ZIO.attemptBlocking(docker.pauseContainerCmd(id).exec())
-          started <- Clock.nanoTime
-          result <- stored(store.claimRun(RunId("stalled-2"), "pod", 10.seconds)).either
-            .timeout(10.seconds)
-          took <- Clock.nanoTime.map(t => (t - started) / 1000000L)
-          _ <- ZIO.attemptBlocking(docker.unpauseContainerCmd(id).exec())
+          // paused for exactly as long as the scope lasts, so a failure in between cannot leave the
+          // container paused for the tests that follow
+          timed <- ZIO.scoped {
+            ZIO.acquireRelease(ZIO.attemptBlocking(docker.pauseContainerCmd(id).exec()))(_ =>
+              ZIO.attemptBlocking(docker.unpauseContainerCmd(id).exec()).ignore
+            ) *> (for
+              started <- Clock.nanoTime
+              result <- stored(store.claimRun(RunId("stalled-2"), "pod", 10.seconds)).either
+                .timeout(10.seconds)
+              took <- Clock.nanoTime.map(t => (t - started) / 1000000L)
+            yield (result, took))
+          }
+          (result, took) = timed
           // and the store works again once the server is back
           after <- stored(store.claimRun(RunId("stalled-3"), "pod", 10.seconds)).retry(
             Schedule.spaced(500.millis) && Schedule.recurs(20)

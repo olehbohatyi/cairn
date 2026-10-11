@@ -77,6 +77,8 @@ object RunLease:
       Left("the margin leaves no room for two renewal rounds before the deadline")
     else if release.isZero || release.isNegative then Left("the release timeout must be positive")
     else if claim.isZero || claim.isNegative then Left("the claim timeout must be positive")
+    else if claim.compareTo(lease) >= 0 then
+      Left("the claim timeout must be less than the lease: a claim that outlasts it is useless")
     else Right(new RunLease(lease, every, back, release, claim, holder))
 
   /** A name for this process, random per start. Informational. */

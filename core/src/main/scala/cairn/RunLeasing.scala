@@ -12,6 +12,27 @@ import zio.*
  */
 private[cairn] object RunLeasing:
 
+  /**
+   * Where the heartbeat, the fence and the race that acts on them run: two daemon threads of their
+   * own, apart from ZIO's default executor, which a node that does CPU work without yielding can
+   * occupy entirely. Without this the fence fiber is queued behind that work, so the interrupt is
+   * not even sent until the work ends, and a healthy run is stopped as an `Unconfirmed` loss
+   * because its renewals could not be sent. It does not make the node stop: the body is interrupted
+   * at its next operation boundary, so a single long operation still runs to its end. The threads
+   * are shared by every leased run in the JVM, and the work on them is a clock read and a call into
+   * the store, which a JDBC store makes on the blocking pool.
+   */
+  private lazy val heartbeatExecutor: Executor =
+    Executor.fromJavaExecutor(
+      java.util.concurrent.Executors.newFixedThreadPool(
+        2,
+        (task: Runnable) =>
+          val thread = new Thread(task, "cairn-heartbeat")
+          thread.setDaemon(true)
+          thread
+      )
+    )
+
   /** Whether the graph has a `Gate`, from `Path.walk` and not from any stored text. */
   def hasGate(graph: Node[?, ?, ?, ?]): Boolean =
     Path.walk(graph).exists(_.node.isInstanceOf[Node.Gate[?, ?, ?, ?]])
@@ -211,8 +232,8 @@ private[cairn] object RunLeasing:
 
         // `start` runs as the uninterruptible acquire of the run's `acquireRelease`, and a fork
         // inherits that, so the loops are made interruptible explicitly or `stop` could not end them
-        beatFiber <- ZIO.interruptible(beat).forkDaemon
-        fenceFiber <- ZIO.interruptible(fence).forkDaemon
+        beatFiber <- ZIO.onExecutor(heartbeatExecutor)(ZIO.interruptible(beat)).forkDaemon
+        fenceFiber <- ZIO.onExecutor(heartbeatExecutor)(ZIO.interruptible(fence)).forkDaemon
       yield new Heartbeat(
         signal.await.flatMap(ZIO.fail(_)),
         beatFiber.interrupt *> fenceFiber.interrupt *>

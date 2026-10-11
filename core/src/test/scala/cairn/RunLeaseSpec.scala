@@ -62,5 +62,12 @@ object RunLeaseSpec extends ZIOSpecDefault:
         RunLease.of(lease = 2999.millis, allowShortLease = true).isRight,
         RunLease.of(lease = RunLease.MinLease).isRight
       )
+    },
+    test("a claim timeout at or above the lease is refused") {
+      assertTrue(
+        RunLease.of(lease = 30.seconds, claimTimeout = Some(30.seconds)).isLeft,
+        RunLease.of(lease = 30.seconds, claimTimeout = Some(31.seconds)).isLeft,
+        RunLease.of(lease = 30.seconds, claimTimeout = Some(29.seconds)).isRight
+      )
     }
   )
