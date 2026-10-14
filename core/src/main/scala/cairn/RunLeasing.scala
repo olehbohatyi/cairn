@@ -13,14 +13,16 @@ import zio.*
 private[cairn] object RunLeasing:
 
   /**
-   * Where the heartbeat, the fence and the race that acts on them run: two daemon threads of their
-   * own, apart from ZIO's default executor, which a node that does CPU work without yielding can
-   * occupy entirely. Without this the fence fiber is queued behind that work, so the interrupt is
-   * not even sent until the work ends, and a healthy run is stopped as an `Unconfirmed` loss
-   * because its renewals could not be sent. It does not make the node stop: the body is interrupted
-   * at its next operation boundary, so a single long operation still runs to its end. The threads
-   * are shared by every leased run in the JVM, and the work on them is a clock read and a call into
-   * the store, which a JDBC store makes on the blocking pool.
+   * Where the heartbeat's renewal loop and its fence run: two daemon threads of their own, apart
+   * from ZIO's default executor, which a node that does CPU work without yielding can occupy
+   * entirely. Without this the renewals are queued behind that work and a healthy run is stopped as
+   * an `Unconfirmed` loss (`SaturationSpec`, first test, fails without it). The beat's placement is
+   * demonstrated; the fence's is not (moving only the fence back fails nothing). It does not make a
+   * node stop: the body is interrupted at its next yield point, so CPU work that never yields runs
+   * to its end and past a takeover (`SaturationSpec`, last test, measures how far). Two threads are
+   * shared by every leased run in the JVM, on the assumption that a tick is a clock read and a call
+   * into the store, and that a JDBC store makes that call on the blocking pool; a store whose calls
+   * block the calling thread would need more.
    */
   private lazy val heartbeatExecutor: Executor =
     Executor.fromJavaExecutor(

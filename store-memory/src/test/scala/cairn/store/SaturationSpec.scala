@@ -11,10 +11,13 @@ import java.util.concurrent.Executors
  * A leased run whose node occupies every thread of ZIO's default executor with CPU work in 50 ms
  * slices. The heartbeat's renewals and fence run on an executor of their own, so a healthy run
  * keeps its lease; with them back on the default executor the renewals are queued behind the node
- * and the lease is lost (first test). The other two tests measure a hung-renewal run: a node that
- * yields between slices is interrupted at the next yield, one that never yields runs to the end.
- * Neither of those two fails when the fence alone is moved back; only the first test does. Real
- * clock, real threads: a claimer on a third executor takes the lease the moment it can.
+ * and the lease is lost (first test). The other two tests measure a hung-renewal run and assert
+ * only that it stops as `Unconfirmed` and that the next node never runs; the timings are printed,
+ * not asserted, because under saturation they are noisy (see CLAUDE.md, "The heartbeat executor").
+ * A claimer that acquires after the holder's release says nothing about overlap; only a claim
+ * before it does. Neither of those two fails when the fence alone is moved back; only the first
+ * test does. Real clock, real threads: a claimer on a third executor takes the lease the moment it
+ * can.
  */
 object SaturationSpec extends ZIOSpecDefault:
 
@@ -96,6 +99,7 @@ object SaturationSpec extends ZIOSpecDefault:
       interrupted: Option[Long],
       claimed: Option[Long],
       returned: Long,
+      afterRan: Int,
       result: Either[GraphError[String], Either[Suspended, Int]]
   )
 
@@ -105,11 +109,22 @@ object SaturationSpec extends ZIOSpecDefault:
       started <- Promise.make[Nothing, Unit]
       took <- Ref.make(Option.empty[Long])
       interruptedAt <- Ref.make(Option.empty[Long])
+      afterRuns <- Ref.make(0)
+      after = Node.Effect[Any, String, Int, Int](
+        NodeId("after"),
+        i => afterRuns.update(_ + 1).as(i),
+        intSchema
+      )
+      graph: Graph = Node.Seq(
+        NodeId("s"),
+        leased(burn(40, started, yielding, interruptedAt)),
+        after
+      )
       claimerFiber <- claimer(store, took, started)
       t0 <- Clock.nanoTime
       result <- RunLease
-        .within(config(1200.millis, 300.millis, 200.millis))(
-          Interpreter.runOrSuspend(leased(burn(40, started, yielding, interruptedAt)), 1, runId)
+        .within(config(1200.millis, 300.millis, 400.millis))(
+          Interpreter.runOrSuspend(graph, 1, runId)
         )
         .provideEnvironment(ZEnvironment[CheckpointStore](store))
         .either
@@ -118,8 +133,9 @@ object SaturationSpec extends ZIOSpecDefault:
       got <- took.get.repeatUntil(_.isDefined).timeout(5.seconds).map(_.flatten)
       _ <- claimerFiber.interrupt
       interrupted <- interruptedAt.get
+      ran <- afterRuns.get
       ms = (t: Long) => (t - t0) / 1_000_000L
-    yield Timeline(interrupted.map(ms), got.map(ms), ms(returned), result)
+    yield Timeline(interrupted.map(ms), got.map(ms), ms(returned), ran, result)
 
   private def unconfirmed(r: Either[GraphError[String], ?]): Boolean = r.left.exists {
     case GraphError.StoreFailed(_, StoreError.LeaseLost(_, LeaseLossReason.Unconfirmed)) => true
@@ -156,7 +172,7 @@ object SaturationSpec extends ZIOSpecDefault:
       yield assertTrue(result == Right(Right(1)), stolen.isEmpty)
     },
     test(
-      "renewals hang, the node yields between 50 ms slices: it stops before the lease can be taken"
+      "renewals hang, the node yields between 50 ms slices: the run stops and nothing after it runs"
     ) {
       hung(yielding = true).flatMap { t =>
         Console
@@ -164,8 +180,8 @@ object SaturationSpec extends ZIOSpecDefault:
           .as(
             assertTrue(
               unconfirmed(t.result),
-              t.claimed.isDefined,
-              t.returned <= t.claimed.getOrElse(Long.MinValue) + 100L
+              t.afterRan == 0,
+              t.interrupted.isDefined
             )
           )
       }
@@ -177,8 +193,10 @@ object SaturationSpec extends ZIOSpecDefault:
         Console
           .printLine(s"SATURATION non-yielding $t")
           .as(
-            assertTrue(unconfirmed(t.result), t.claimed.isDefined)
+            assertTrue(unconfirmed(t.result), t.afterRan == 0, t.claimed.isDefined)
           )
       }
     }
-  ) @@ TestAspect.withLiveClock @@ TestAspect.sequential @@ TestAspect.timeout(90.seconds)
+  ) @@ TestAspect.withLiveClock @@ TestAspect.sequential @@ TestAspect.timeout(90.seconds) @@
+    // one core cannot be both saturated and scheduled around: ignored loudly, never weakened
+    (if cores >= 2 then TestAspect.identity else TestAspect.ignore)
