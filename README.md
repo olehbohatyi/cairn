@@ -141,6 +141,12 @@ already running finishes first, so two holders can briefly overlap; checkpoints 
 state stays consistent, and the cost is a node run (and billed) twice. That is what the idempotency
 key is for. `RunBusy.mayHavePartlyRun` says which of the two situations a busy run is in.
 
+A node is stopped only where it yields. CPU-bound work in a node must yield between steps (`ZIO.yieldNow`)
+or, inside `ZIO.attemptBlockingInterrupt`, check `Thread.interrupted` (a bare busy loop there ignores the
+interrupt, which we hit); a node that does neither runs to its end, past the lease and
+any takeover, whatever the heartbeat does. Measured: a node of 2 s of unyielding CPU overlapped a
+takeover by about 800 ms.
+
 ## When not to use cairn
 
 A single LLM call — summarize this, classify that. Use an HTTP client.
@@ -201,8 +207,9 @@ suite runs in milliseconds, costs nothing, and is deterministic.
 
 **Connections.** `cairn-store-postgres` opens two pools per store: the main one
 (`maxPoolSize`, default 10) and a lease pool for the run-lease heartbeat
-(`leasePoolSize`, default 4, one connection kept idle). A process therefore holds up to
-`maxPoolSize + leasePoolSize` connections, 14 by default, where earlier builds held
+(`leasePoolSize`, default 4; one connection is opened at start and it grows on demand). The main
+pool opens all of `maxPoolSize` at start, so a process holds 11 connections at rest and up to
+`maxPoolSize + leasePoolSize`, 14 by default, where earlier builds held
 `maxPoolSize`, and a fleet's total grows by `leasePoolSize` per process. Recompute it against the
 server's `max_connections`. Size `leasePoolSize` to the number of gate-bearing runs one process
 executes at once; a heartbeat that cannot get a connection in time stops its run as a lost lease.

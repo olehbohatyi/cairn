@@ -492,6 +492,8 @@ judge's first word — that bug silently broke the fail-safe default once alread
   first, then implement. If the example is awkward to write, the API is wrong.
 - Do not add a dependency to `core` without asking.
 - Do not invent a new node constructor without asking.
+- One writer per working tree at a time. Two sessions committing to one tree is how
+  three commits arrived unreviewed; if another session is active, stop and say so.
 
 ## Commands
 
@@ -1498,17 +1500,38 @@ Recorded at the code that would change, not just here.
     own thread): a healthy run completes and the claimer never gets the lease; with
     the beat and fence back on the default executor the same test fails (3 runs
     clean with the executor, the mutation caught; moving only the beat back is also
-    caught). Not demonstrated: the fence's own placement, and the placement of the
-    race that acts on the fence's signal. Moving only the fence back, in the hung
-    tests, fails nothing; a variant that also ran the race on the heartbeat executor
-    was built and removed, because moving it back failed nothing either. What the
-    executor does NOT do, measured with renewals hung (lease 1200 ms, margin 200 ms,
-    fence at about 1000 ms): a node that yields between its 50 ms slices was
-    interrupted at 1118 to 1172 ms and the run returned 12 to 21 ms before the
-    claimer got the lease (an overlap of minus 12 to minus 21 ms; the assertion
-    allows plus 100); a node that never yields was interrupted at 2015 to 2026 ms,
-    when its 2 s of work ended, and returned at about 2017 to 2028 ms against a
-    claimer at about 1203 to 1217: an overlap of about 800 ms. That is the limit. A
+    caught). The beat's placement is demonstrated, the fence's is not: moving only the
+    fence back, in the hung tests, fails nothing. A variant that also ran the race on
+    the heartbeat executor was built and removed, because moving it back failed
+    nothing either. The failing assertion with the beat and fence on the default
+    executor is the healthy run's result, `Left(StoreFailed(LeaseLost(Unconfirmed)))`
+    instead of `Right`; the claimer did not need to take the lease for it to fail.
+    Two threads serve every leased run in the JVM, on the assumption that a tick is a
+    clock read and a call into the store, and that a JDBC store makes its call on the
+    blocking pool. What the
+    executor does NOT do, measured with renewals hung (lease 1200 ms, margin 400 ms,
+    so the fence is due about 800 ms after the claim; 25 runs, real clock): a node
+    that yields between its 50 ms slices was interrupted at a median of 973 ms
+    (range 930 to 1272), that is about 170 ms after the fence's deadline (range 125
+    to 467), and the run returned within about 5 ms of that. The store's expiry is
+    1200 ms after the claim, so one run in 25 (1272 ms) was interrupted after the
+    lease had expired. A first version of the test, with a margin of 200 ms,
+    asserted that the run returned before the claimer got the lease. That
+    assertion measured nothing: a stopped holder releases its lease and the claimer
+    then takes it, so "returned before claimed" holds by construction. The overlap
+    that counts is a claim that lands before the holder's release, and only the
+    non-yielding case shows one. With that version, in 17 completed runs, one run
+    was interrupted at 1305 ms against an expiry near 1205 and failed it; three more
+    runs of the 20 gave no result (an sbt client stall, as noted elsewhere). The test
+    now asserts that the run stops as `Unconfirmed` and that the next node never
+    runs (a node placed after the busy one ran 0 times in every run; with the race
+    that acts on the heartbeat's signal removed, the node after it runs and the test
+    fails), and prints the timings. A node that never yields was interrupted when
+    its 2 s of work ended, at 2011 to 2026 ms, 25 runs: the claimer, polling from its
+    own thread, took the lease at about 1203 to 1217 ms, an overlap of 787 to 1141
+    ms (and 2503 ms in one earlier run). That is the limit, and the lateness above
+    means the margin must exceed the interrupt delay of the node's slowest yield
+    point, not just the fence: the default margin of L/6 is 5 s. A
     CPU-bound node that does not yield runs past a takeover whatever executor the
     fence is on, so the overlap bound of the stall measurement holds only for nodes
     that yield (or block interruptibly); an uninterruptible or non-yielding node
@@ -1540,8 +1563,9 @@ Recorded at the code that would change, not just here.
     fibers were starved as well and the loaded condition had not finished after 48
     minutes, so it was killed. That last case is the documented limit (a saturated
     default executor starves the heartbeat, which would read as `Unconfirmed`): the
-    starvation of the measuring fibers was observed, an `Unconfirmed` stop of a
-    leased run under that load was not tried. The floor: the renewal interval is a third of the
+    starvation of the measuring fibers was observed, `SaturationSpec` shows
+    the stop: with the beat and fence on the default executor, a healthy leased run
+    under 4 burners on 4 cores fails with `StoreFailed(LeaseLost(Unconfirmed))`. The floor: the renewal interval is a third of the
     lease and a renewal is abandoned after it, so a 3 s lease gives 1 s against the
     largest round trip seen, 307.9 ms (3.2 times), and a 500 ms margin against the
     largest lateness seen, 56.9 ms (8.8 times). Those ratios are a judgement and not
