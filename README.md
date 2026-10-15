@@ -145,7 +145,10 @@ A node is stopped only where it yields. CPU-bound work in a node must yield betw
 or, inside `ZIO.attemptBlockingInterrupt`, check `Thread.interrupted` (a bare busy loop there ignores the
 interrupt, which we hit); a node that does neither runs to its end, past the lease and
 any takeover, whatever the heartbeat does. Measured: a node of 2 s of unyielding CPU overlapped a
-takeover by about 800 ms.
+takeover by about 800 ms. A node that does yield is still stopped late under load (107 to 568 ms after the
+fence in 100 runs with 50 ms between yields, on a saturated 4-core machine, one run in 100 after the lease
+had expired), so keep `margin` above your longest gap between yield points plus the scheduling delay
+you expect at your worst load; the default is 5 s.
 
 ## When not to use cairn
 

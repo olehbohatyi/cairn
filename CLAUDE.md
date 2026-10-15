@@ -1529,9 +1529,25 @@ Recorded at the code that would change, not just here.
     fails), and prints the timings. A node that never yields was interrupted when
     its 2 s of work ended, at 2011 to 2026 ms, 25 runs: the claimer, polling from its
     own thread, took the lease at about 1203 to 1217 ms, an overlap of 787 to 1141
-    ms (and 2503 ms in one earlier run). That is the limit, and the lateness above
-    means the margin must exceed the interrupt delay of the node's slowest yield
-    point, not just the fence: the default margin of L/6 is 5 s. A
+    ms (and 2503 ms in one earlier run). That is the limit. For a node that does yield, the stop is
+    observed and not tested: nothing in the suite asserts that it stops before expiry,
+    because under saturation the lateness is noisy (a timing assertion broke 1 run in
+    17 and was removed). The observation is kept out of the suite in
+    `measurements/SaturationTiming.scala`, 100 runs at margin 400 ms
+    (`measurements/results/saturation-timing.txt`): the interrupt came 107 to 568 ms
+    after the fence's deadline (median 147, 90th percentile 198), and 1 run in 100 came
+    after the lease had expired (with 1 in 25 earlier): a measured counterexample at
+    that margin, with a node that yields every 50 ms. The delay is not the yield
+    interval; it is the yield interval plus the scheduling delay on a saturated
+    default executor, which the node's author cannot control. The rule: the margin
+    must exceed the node's longest gap between yield points plus the scheduling delay
+    under the host's worst load. The default margin of L/6 (5 s) is about ten times
+    the worst lateness seen here, which is a judgement from one machine and one load
+    shape, with the same standing as the 3 s floor, not a bound. The three runs of
+    the first 20 that gave no result (an sbt client stall) are excluded from every
+    count above, not counted as passes. The healthy-run test alone, run 20 times
+    (with the poller): 19 passed and 1 gave no result (excluded); an earlier attempt
+    ran two loops at once, which loads the machine, and was discarded. A
     CPU-bound node that does not yield runs past a takeover whatever executor the
     fence is on, so the overlap bound of the stall measurement holds only for nodes
     that yield (or block interruptibly); an uninterruptible or non-yielding node
