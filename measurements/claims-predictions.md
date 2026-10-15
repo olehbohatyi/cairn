@@ -42,4 +42,36 @@ P10. `sbt publishLocal`, then `scala-cli run examples/.../ClaimsExample.scala` e
 
 ## Verdicts
 
-(filled in after the runs, each as met or missed, as for the stall measurement)
+Run against Postgres 16 (testcontainers), 2026-10-15, `ClaimsAcceptanceSpec` (6 tests) and `ClaimsExampleSpec` (2).
+Every prediction was met on the first run; no defect was found. What each verdict rests on, and what changed
+from the plan while building:
+
+- P1 met: `Left(Suspended)` at the gate `claim#0/review#1/approve`; counts (llm, fraud, estimate, judge, settle) =
+  (1, 1, 1, 1, 0); 4 checkpoints; `costs` sum 4650; one pending gate; lease free.
+- P2 met: `Listed(live = 1, stale = 0)` from a store opened over new pools.
+- P3 met: `Ran(Right(ClaimDecision(true, 7560, ...)))`; counts (1, 1, 1, 1, 1); 5 checkpoints; 4650; one audit row; lease free.
+- P4 met: `Right`, 5 checkpoints, 4650, no pending gate, and the gate's stored state is `NotRequired` (this last
+  assertion was added after the first green run, which had checked only "no pending gate").
+- P5 met: one `Ran(Right(_))`, one `DecidedButBusy("pod-1", _, false)`; settle ran once; counts (1, 1, 1, 1, 1); 5 checkpoints; one audit row.
+- P6 met: `NotApplied(AlreadyDecided(state with status Granted))`.
+- P7 met: `BudgetExceeded(4650, 3000)`; 1 checkpoint; counts (1, 0, 0, 0, 0); the rerun under 0.01 USD is `Left`
+  (suspended) with 4 checkpoints and the model called once in total.
+- P8 met: `NodeFailed(extract, WouldExceedBudget(2560, 2000))`; 0 checkpoints; 0 model calls.
+- P9 met: `LlmError.Rejected`; the counting wrapper saw the one attempt, nothing left the process.
+- P10 met: `sbt publishLocal` (at 0.1.0-SNAPSHOT, see below) then `scala-cli run ...ClaimsExample.scala` exited 0 and
+  printed `suspended at claim#0/review#1/approve` and `resumed: Ran(Right(ClaimDecision(true,7560,fraud score 0, payout 7560)))`.
+
+Mutations (each caught): the gate threshold raised past the amount (3 of 6 fail), no lease taken for gate-bearing
+graphs (P5 fails alone), the judge hook never counted (3 of 6 fail), and for the offline spec: a header dependency
+at another version, a header Scala at another version, the threshold raised.
+
+Found while building, none a library defect:
+- On a case-insensitive file system (macOS) an `@main def claimsExample` in `ClaimsExample.scala` compiles to
+  `claimsExample.class`, which overwrites the object's `ClaimsExample.class`; the symptom was "value big is not a
+  member of object ClaimsExample" from a test. The example's main is `claims`.
+- The build's version is dynver (`0.0.0+106-916f7fdf+...-SNAPSHOT`), so `publishLocal` does not produce the version the
+  file's `//> using dep` lines name. Procedure: a temporary `ThisBuild / version := "0.1.0-SNAPSHOT"` sbt file,
+  `publishLocal` of core, llm, storeMemory and testkit, then `scala-cli run`. scala-cli probes Maven Central for
+  snapshot metadata first (the "Failed to download" lines) and then resolves from `~/.ivy2/local`.
+- `testFast` runs `examples/testOnly` on the two offline specs only, because the acceptance spec needs Docker.
+- Docker Desktop was not running; it was started to run the spec.
