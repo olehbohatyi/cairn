@@ -1,0 +1,69 @@
+{
+      "version" : 1,
+      "calls" : [
+        {
+          "request" : {
+            "model" : "claude-haiku-4-5",
+            "prompt" : "Extract the claim as JSON: Hail damaged the roof of policy P-1; the repair is 8400 euros.",
+            "max_tokens" : 512,
+            "schema" : {
+              "type" : "object",
+              "properties" : {
+                "policyId" : {
+                  "type" : "string"
+                },
+                "amount" : {
+                  "type" : "integer"
+                },
+                "cause" : {
+                  "type" : "string"
+                }
+              },
+              "required" : [
+                "policyId",
+                "amount",
+                "cause"
+              ],
+              "additionalProperties" : false
+            }
+          },
+          "response" : {
+            "text" : "{\"policyId\":\"P-1\",\"amount\":8400,\"cause\":\"hail\"}",
+            "input_tokens" : 4000,
+            "output_tokens" : 130
+          }
+        },
+        {
+          "request" : {
+            "model" : "claude-haiku-4-5",
+            "prompt" : "Extract the claim as JSON: A fence panel of policy P-2 blew down; 1200 euros.",
+            "max_tokens" : 512,
+            "schema" : {
+              "type" : "object",
+              "properties" : {
+                "policyId" : {
+                  "type" : "string"
+                },
+                "amount" : {
+                  "type" : "integer"
+                },
+                "cause" : {
+                  "type" : "string"
+                }
+              },
+              "required" : [
+                "policyId",
+                "amount",
+                "cause"
+              ],
+              "additionalProperties" : false
+            }
+          },
+          "response" : {
+            "text" : "{\"policyId\":\"P-2\",\"amount\":1200,\"cause\":\"wind\"}",
+            "input_tokens" : 4000,
+            "output_tokens" : 130
+          }
+        }
+      ]
+    }

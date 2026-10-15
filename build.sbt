@@ -91,7 +91,7 @@ lazy val testkit = project
 
 lazy val examples = project
   .in(file("examples"))
-  .dependsOn(core, llm, storeMemory, storePostgres, storeDbos, testkit % Test)
+  .dependsOn(core, llm, storeMemory, storePostgres, storeDbos, testkit)
   .settings(commonSettings)
   .settings(
     name := "cairn-examples",
@@ -116,5 +116,5 @@ addCommandAlias("lint", ";scalafmtCheckAll;scalafixAll --check")
 addCommandAlias("testAll", ";test")
 addCommandAlias(
   "testFast",
-  ";core/test;llm/test;storeMemory/test;storeDbos/test;testkit/test;examples/test"
+  ";core/test;llm/test;storeMemory/test;storeDbos/test;testkit/test;examples/testOnly cairn.examples.ClaimsExampleSpec cairn.examples.ExamplesScaffoldSpec"
 )

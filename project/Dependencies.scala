@@ -54,5 +54,6 @@ object Dependencies {
 
   val testkit: Seq[ModuleID] = Seq(zioTest, zioTestSbt)
 
-  val examples: Seq[ModuleID] = Seq(zioTest, zioTestSbt)
+  val examples: Seq[ModuleID] =
+    Seq(zioTest, zioTestSbt, testcontainersScalaCore, testcontainersScalaPostgres)
 }
