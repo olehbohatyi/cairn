@@ -500,9 +500,14 @@ judge's first word — that bug silently broke the fail-safe default once alread
 ```
 sbt lint          scalafmtCheck + scalafix --check
 sbt testAll       unit + integration (needs Docker)
-sbt testFast      unit only, offline, no Docker
+sbt testFast      unit only, offline, no Docker (examples: only its two offline specs)
 sbt docs/mdoc     build and typecheck documentation
 ```
+
+`examples/` holds the claims scenario (`ClaimsExample.scala`, runnable with `scala-cli` after a
+`publishLocal` at `0.1.0-SNAPSHOT`; the build's own version is dynver) and `ClaimsAcceptanceSpec`, which
+runs it on Postgres and needs Docker. Its predictions and verdicts are in `measurements/claims-predictions.md`.
+On a case-insensitive file system do not give an `@main` the name of an object in the same file.
 
 ## Open decisions
 
