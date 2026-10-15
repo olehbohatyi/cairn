@@ -1,0 +1,405 @@
+package cairn.examples
+
+import cairn.*
+import cairn.examples.ClaimsExample.*
+import cairn.llm.*
+import cairn.store.postgres.*
+import cairn.testkit.RecordingLlmClient
+import com.dimafeng.testcontainers.PostgreSQLContainer
+import org.testcontainers.utility.DockerImageName
+import zio.*
+import zio.test.*
+
+import java.nio.file.{Files, Paths}
+
+/**
+ * The claims scenario end to end against real Postgres, with the model answering from a committed
+ * fixture. Predictions for every step are in `measurements/claims-predictions.md`, written before
+ * this spec; the P-numbers below refer to them. No test makes a network call: the fixture is
+ * replayed, and a request not in it is a typed `Rejected` (P9).
+ */
+object ClaimsAcceptanceSpec extends ZIOSpecDefault:
+
+  // ---- plumbing
+
+  private val container: ZLayer[Any, Throwable, PostgreSQLContainer] =
+    ZLayer.scoped(
+      ZIO.acquireRelease(
+        ZIO.attemptBlocking {
+          val c = PostgreSQLContainer(dockerImageNameOverride =
+            DockerImageName.parse("postgres:16-alpine")
+          )
+          c.start()
+          c
+        }
+      )(c => ZIO.attemptBlocking(c.stop()).ignore)
+    )
+
+  private def config(c: PostgreSQLContainer): PostgresConfig =
+    val url = c.jdbcUrl
+    // the container has no SSL; see PostgresTestSupport in store-postgres
+    val plain = if url.contains("sslmode=") then url
+    else url + (if url.contains("?") then "&" else "?") + "sslmode=disable"
+    PostgresConfig(plain, c.username, c.password, maxPoolSize = 8)
+
+  /** One process: a store over its own pools, closed when the scope ends. */
+  private def openStore(c: PostgreSQLContainer): ZIO[Scope, StoreError, CheckpointStore] =
+    PostgresStore.layer(config(c)).build.map(_.get[CheckpointStore])
+
+  private def fixture: Task[String] =
+    ZIO.attemptBlocking {
+      val start = Paths.get(java.lang.System.getProperty("user.dir")).toAbsolutePath
+      Iterator
+        .iterate(Option(start))(_.flatMap(d => Option(d.getParent)))
+        .takeWhile(_.isDefined)
+        .flatten
+        .map(_.resolve("examples/fixtures/claims.json"))
+        .find(Files.exists(_))
+        .map(_.toString)
+        .getOrElse("examples/fixtures/claims.json")
+    }
+
+  final private class CountingClient(inner: LlmClient, calls: Ref[Int]) extends LlmClient:
+    def complete(request: LlmRequest): IO[LlmError, LlmResponse] =
+      calls.update(_ + 1) *> inner.complete(request)
+
+  final private case class Counts(
+      llm: Ref[Int],
+      fraud: Ref[Int],
+      estimate: Ref[Int],
+      judge: Ref[Int],
+      settle: Ref[Int]
+  ):
+    def snapshot: UIO[(Int, Int, Int, Int, Int)] =
+      for a <- llm.get; b <- fraud.get; c <- estimate.get; d <- judge.get; e <- settle.get
+      yield (a, b, c, d, e)
+
+  private val newCounts: UIO[Counts] =
+    for a <- Ref.make(0); b <- Ref.make(0); c <- Ref.make(0); d <- Ref.make(0); e <- Ref.make(0)
+    yield Counts(a, b, c, d, e)
+
+  private def hooks(
+      counts: Counts,
+      latch: Option[(Promise[Nothing, Unit], Promise[Nothing, Unit])] = None
+  ) =
+    Hooks(
+      onFraud = counts.fraud.update(_ + 1),
+      onEstimate = counts.estimate.update(_ + 1),
+      onJudge = counts.judge.update(_ + 1),
+      beforeSettle =
+        counts.settle.update(_ + 1) *> latch.fold(ZIO.unit) { case (started, release) =>
+          started.succeed(()) *> release.await
+        }
+    )
+
+  /** The replay client, counting the calls made to it. */
+  private def llmEnv(counts: Counts): ZIO[Scope, LlmError, ZEnvironment[LlmClient]] =
+    fixture.orDie.flatMap(path =>
+      RecordingLlmClient
+        .replay(path)
+        .build
+        .map(l => ZEnvironment[LlmClient](new CountingClient(l.get[LlmClient], counts.llm)))
+    )
+
+  private def die[A](effect: IO[StoreError, A]): UIO[A] =
+    effect.mapError(e => new RuntimeException(e.toString)).orDie
+
+  private def lease(holder: String): RunLease = RunLease.of(holder = holder).toOption.get
+
+  private def total(costs: Chunk[Money]): Long = costs.map(_.micros).sum
+
+  private def checkpointsOf(store: CheckpointStore, runId: RunId): UIO[Int] =
+    die(store.list(runId)).map(_.size)
+
+  private def leaseFree(store: CheckpointStore, runId: RunId): UIO[Boolean] =
+    die(store.claimRun(runId, "probe", 10.seconds)).flatMap {
+      case Claim.Acquired(token) => die(store.releaseRun(runId, token)).as(true)
+      case _ => ZIO.succeed(false)
+    }
+
+  private def firstGate(r: Either[Suspended, ClaimDecision]): Option[PendingGate] =
+    r.left.toOption.map(_.pending.head)
+
+  // ---- the scenario
+
+  def spec = suite("claims, end to end")(
+    test("P1-P3 BIG: hold at the gate, restart the pool, resume and settle") {
+      val runId = RunId("claims-big-1")
+      for
+        c <- ZIO.service[PostgreSQLContainer]
+        counts <- newCounts
+        // first process
+        first <- ZIO.scoped {
+          for
+            store <- openStore(c)
+            llm <- llmEnv(counts)
+            env = llm ++ ZEnvironment(store)
+            r <- RunLease
+              .within(lease("pod-1"))(
+                Interpreter.runOrSuspend(graph(hooks(counts)), big, runId)
+              )
+              .provideEnvironment(env)
+            n <- checkpointsOf(store, runId)
+            spent <- die(store.costs(runId))
+            pending <- die(store.pendingGates(runId))
+            free <- leaseFree(store, runId)
+          yield (r, n, total(spent), pending.size, free)
+        }
+        (r1, n1, spent1, pending1, free1) = first
+        afterFirst <- counts.snapshot
+        // second process, new pools over the same database
+        second <- ZIO.scoped {
+          for
+            store <- openStore(c)
+            llm <- llmEnv(counts)
+            env = llm ++ ZEnvironment(store)
+            listed <- GateDecisions.pending(runId).provideEnvironment(ZEnvironment(store))
+            gate <- listed match
+              case PendingResult.Listed(live, stale) => ZIO.succeed((live, stale))
+              case PendingResult.RunNotBound => ZIO.dieMessage("run not bound after restart")
+            resumed <- RunLease
+              .within(lease("pod-2"))(
+                Interpreter.resume(
+                  graph(hooks(counts)),
+                  big,
+                  runId,
+                  gate._1.head,
+                  Decision.Grant,
+                  "alice",
+                  None
+                )
+              )
+              .provideEnvironment(env)
+            n <- checkpointsOf(store, runId)
+            spent <- die(store.costs(runId))
+            audit <- die(store.gateDecisions(runId))
+            free <- leaseFree(store, runId)
+          yield (gate._1.size, gate._2.size, resumed, n, total(spent), audit.size, free)
+        }
+        (live, stale, resumed, n2, spent2, audits, free2) = second
+        afterSecond <- counts.snapshot
+      yield assertTrue(
+        // P1: suspended at exactly one gate; one call to the model and one of each other node; 4 checkpoints
+        firstGate(r1).exists(_.key.value.endsWith("approve")),
+        afterFirst == (1, 1, 1, 1, 0),
+        n1 == 4,
+        spent1 == 4650L,
+        pending1 == 1,
+        free1,
+        // P2: after the restart the one gate is live and nothing is stale
+        live == 1,
+        stale == 0,
+        // P3: resumed to the end; nothing re-run except settle; spend unchanged
+        resumed.isInstanceOf[Resumed.Ran[?, ?]],
+        resumed match
+          case Resumed.Ran(Right(d)) => d.approved && d.amount == 7560
+          case _ => false,
+        afterSecond == (1, 1, 1, 1, 1),
+        n2 == 5,
+        spent2 == 4650L,
+        audits == 1,
+        free2
+      )
+    },
+    test("P4 SMALL: the gate does not hold") {
+      val runId = RunId("claims-small-1")
+      for
+        c <- ZIO.service[PostgreSQLContainer]
+        counts <- newCounts
+        out <- ZIO.scoped {
+          for
+            store <- openStore(c)
+            llm <- llmEnv(counts)
+            env = llm ++ ZEnvironment(store)
+            r <- RunLease
+              .within(lease("pod-1"))(
+                Interpreter.runOrSuspend(graph(hooks(counts)), small, runId)
+              )
+              .provideEnvironment(env)
+            n <- checkpointsOf(store, runId)
+            spent <- die(store.costs(runId))
+            state <- die(store.gateState(runId, NodeId("claim#0/review#1/approve"), Attempt.first))
+            pending <- die(store.pendingGates(runId))
+          yield (r, n, total(spent), pending.size, state.map(_.status))
+        }
+        (r, n, spent, pending, state) = out
+        snap <- counts.snapshot
+      yield assertTrue(
+        r.isRight,
+        n == 5,
+        spent == 4650L,
+        pending == 0,
+        state.contains(GateStatus.NotRequired),
+        snap == (1, 1, 1, 1, 1)
+      )
+    },
+    test("P5 P6: two resumes of one decision at once, then the opposite decision") {
+      val runId = RunId("claims-big-contend")
+      for
+        c <- ZIO.service[PostgreSQLContainer]
+        counts <- newCounts
+        started <- Promise.make[Nothing, Unit]
+        release <- Promise.make[Nothing, Unit]
+        out <- ZIO.scoped {
+          for
+            storeA <- openStore(c)
+            storeB <- openStore(c)
+            llm <- llmEnv(counts)
+            envA = llm ++ ZEnvironment(storeA)
+            envB = llm ++ ZEnvironment(storeB)
+            _ <- RunLease
+              .within(lease("pod-1"))(
+                Interpreter.runOrSuspend(graph(hooks(counts)), big, runId)
+              )
+              .provideEnvironment(envA)
+            gate <- GateDecisions.pending(runId).provideEnvironment(ZEnvironment(storeA)).flatMap {
+              case PendingResult.Listed(live, _) => ZIO.succeed(live.head)
+              case PendingResult.RunNotBound => ZIO.dieMessage("run not bound")
+            }
+            // pod-1 resumes and is held inside settle
+            a <- RunLease
+              .within(lease("pod-1"))(
+                Interpreter.resume(
+                  graph(hooks(counts, Some((started, release)))),
+                  big,
+                  runId,
+                  gate,
+                  Decision.Grant,
+                  "alice",
+                  None
+                )
+              )
+              .provideEnvironment(envA)
+              .fork
+            _ <- started.await
+            // pod-2 resumes the same decision while pod-1 holds the run
+            b <- RunLease
+              .within(lease("pod-2"))(
+                Interpreter
+                  .resume(graph(hooks(counts)), big, runId, gate, Decision.Grant, "alice", None)
+              )
+              .provideEnvironment(envB)
+            _ <- release.succeed(())
+            aResult <- a.join
+            // the opposite decision after the grant
+            opposite <- RunLease
+              .within(lease("pod-2"))(
+                Interpreter
+                  .resume(graph(hooks(counts)), big, runId, gate, Decision.Deny, "bob", None)
+              )
+              .provideEnvironment(envB)
+            n <- checkpointsOf(storeA, runId)
+            audit <- die(storeA.gateDecisions(runId))
+          yield (aResult, b, opposite, n, audit.size)
+        }
+        (aResult, bResult, opposite, n, audits) = out
+        snap <- counts.snapshot
+      yield assertTrue(
+        // P5
+        aResult match
+          case Resumed.Ran(Right(_)) => true
+          case _ => false,
+        bResult match
+          case Resumed.DecidedButBusy("pod-1", _, false) => true
+          case _ => false,
+        snap == (1, 1, 1, 1, 1),
+        n == 5,
+        audits == 1,
+        // P6
+        opposite match
+          case Resumed.NotApplied(DecideResult.AlreadyDecided(s)) => s.status == GateStatus.Granted
+          case _ => false
+      )
+    },
+    test("P7 BUDGET: a ceiling crossed after extract commits, then raised") {
+      val runId = RunId("claims-budget-1")
+      for
+        c <- ZIO.service[PostgreSQLContainer]
+        counts <- newCounts
+        out <- ZIO.scoped {
+          for
+            store <- openStore(c)
+            llm <- llmEnv(counts)
+            env = llm ++ ZEnvironment(store)
+            first <- Budget
+              .within(Budget.usd(0.003))(
+                RunLease.within(lease("pod-1"))(
+                  Interpreter.runOrSuspend(graph(hooks(counts)), big, runId)
+                )
+              )
+              .provideEnvironment(env)
+              .either
+            n1 <- checkpointsOf(store, runId)
+            snap1 <- counts.snapshot
+            second <- Budget
+              .within(Budget.usd(0.01))(
+                RunLease.within(lease("pod-1"))(
+                  Interpreter.runOrSuspend(graph(hooks(counts)), big, runId)
+                )
+              )
+              .provideEnvironment(env)
+              .either
+            n2 <- checkpointsOf(store, runId)
+          yield (first, n1, snap1, second, n2)
+        }
+        (first, n1, snap1, second, n2) = out
+        snap2 <- counts.snapshot
+      yield assertTrue(
+        first match
+          case Left(GraphError.BudgetExceeded(spent, ceiling)) =>
+            spent.micros == 4650L && ceiling.micros == 3000L
+          case _ => false,
+        n1 == 1,
+        snap1 == (1, 0, 0, 0, 0),
+        second.exists(_.isLeft),
+        n2 == 4,
+        snap2._1 == 1
+      )
+    },
+    test("P8 BUDGET: refused before the call when the worst case cannot fit") {
+      val runId = RunId("claims-budget-2")
+      for
+        c <- ZIO.service[PostgreSQLContainer]
+        counts <- newCounts
+        out <- ZIO.scoped {
+          for
+            store <- openStore(c)
+            llm <- llmEnv(counts)
+            env = llm ++ ZEnvironment(store)
+            r <- Budget
+              .within(Budget.usd(0.002))(
+                RunLease.within(lease("pod-1"))(
+                  Interpreter.runOrSuspend(graph(hooks(counts)), big, runId)
+                )
+              )
+              .provideEnvironment(env)
+              .either
+            n <- checkpointsOf(store, runId)
+          yield (r, n)
+        }
+        (r, n) = out
+        snap <- counts.snapshot
+      yield assertTrue(
+        r match
+          case Left(GraphError.NodeFailed(_, LlmError.WouldExceedBudget(worst, room))) =>
+            worst.micros == 2560L && room.micros == 2000L
+          case _ => false,
+        n == 0,
+        snap._1 == 0
+      )
+    },
+    test("P9 a request that is not in the fixture is refused, not sent") {
+      for
+        counts <- newCounts
+        result <- ZIO.scoped {
+          llmEnv(counts).flatMap(llm =>
+            extract.run(ClaimRequest("other", "an unrecorded claim")).provideEnvironment(llm).either
+          )
+        }
+        snap <- counts.snapshot
+      yield assertTrue(
+        result.left.exists(_.isInstanceOf[LlmError.Rejected]),
+        snap._1 == 1
+      )
+    }
+  ).provideLayerShared(container) @@ TestAspect.sequential @@ TestAspect.timeout(10.minutes)
