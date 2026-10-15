@@ -51,17 +51,26 @@ check needs this field; it never promised the closures.
 
 ## Alternatives
 
-1. Do nothing: run-time detection only, with one node's spend wasted on a misconfigured budget. Costs nothing and is
-   documented already.
-2. Check at the first pre-call only: make the pre-call bound refuse on a mismatch instead of skipping. No ADT
-   change, no fingerprint change; it closes the `Llm.node` case for the first call but leaves custom nodes and the
-   closures as they are. This is the smallest change that removes the wasted spend for the library's own LLM nodes,
-   and it is worth considering before the field.
+1. Do nothing: run-time detection only, with one node's spend wasted on a misconfigured budget. Costs nothing and
+   is documented already.
+2. Refuse in the pre-call bound on a mismatch instead of skipping. No `Effect` field, no fingerprint bump.
+   Cost: the refusal happens inside `Llm.node`, so it must be an `LlmError`, not a `GraphError`, and
+   `BudgetCurrencyMismatch` cannot be raised from there. That means a new `LlmError` case (a public enum change,
+   smaller than the field plus the bump, and next to `WouldExceedBudget`, the case it resembles), and it reaches
+   the caller as `NodeFailed(id, <that case>)`, not as `BudgetCurrencyMismatch`: two spellings of one condition.
+   What it leaves open: a judge or `accept` that calls a model, a non-LLM node that reports spend, and the first
+   check for custom nodes.
 3. A currency on `Budget.within`'s configuration only, with `Llm.node` checking its own model against it: the same
-   effect as alternative 2 with a clearer message.
+   effect and the same cost as 2.
+
+Costs side by side. The field: an existing case changes, `Fingerprint.Version` 2 (stored runs read as
+`FormatChanged` until rebound), literal pins in the fingerprint specs change, and the error stays
+`BudgetCurrencyMismatch`. The pre-call refusal: a new `LlmError` case, the condition has two names, and custom
+nodes stay unchecked until the field exists.
 
 ## Recommendation
 
-Alternative 2 closes the observed problem at a fraction of the cost. The field is worth its fingerprint bump only if
-static validation of custom nodes matters before 0.1.0; nothing in the three reference scenarios needs it. Decision
-and sign-off are yours.
+Take alternative 2 now: it removes the wasted spend for the library's own LLM nodes, which is the observed problem,
+at a fraction of the cost. Defer the field until someone writes a custom costed node, or until static validation
+before a run matters; the bump gets more expensive with every suspended run that exists, so decide it before
+0.1.0 if it is going to be taken at all. Decision and sign-off are yours.

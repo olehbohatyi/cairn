@@ -78,6 +78,27 @@ Found while building, none a library defect:
 - `testFast` runs `examples/testOnly` on the two offline specs only, because the acceptance spec needs Docker.
 - Docker Desktop was not running; it was started to run the spec.
 
+## Mutations (each caught by the spec written for it)
+
+| Mutation | Spec | Failing tests |
+|---|---|---|
+| gate threshold raised to 50000 | acceptance | P1-P3, P5-P6, P7 |
+| no lease taken for gate-bearing graphs | acceptance | P5-P6 only |
+| judge hook never counted | acceptance | P1-P3, P4, P5-P6 |
+| no budget ceiling check at all | acceptance | P7 only |
+| `WouldExceedBudget` guard removed | acceptance | P8 only |
+| a fixture miss falls through to a default response | acceptance | P9 only |
+| committed nodes re-executed (replay ignored) | acceptance | P1-P3, P5-P6, P7 |
+| a header dependency at another version | example | the header test |
+| header Scala set to 3.3.8 | example | the header test |
+| gate threshold raised (offline run) | example | "holds at the gate" |
+
+"Extract is not re-billed" is covered by the re-execution mutation: with replay ignored the second model call is
+`Rejected` (the fixture holds one response) and the resumes fail.
+
+"All ten met" means six predictions with exact numbers or shapes (P1, P3, P4, P5, P7, P8) and four that prove less
+(P2, P6, P9, P10); it should not be read as ten equally strong results.
+
 ## What could have been wrong
 
 Specific enough to fail on a wrong number or shape (exact values or counts): P1 (counts 1,1,1,1,0, 4 checkpoints,

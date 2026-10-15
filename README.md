@@ -207,7 +207,7 @@ suite runs in milliseconds, costs nothing, and is deterministic.
 |---|---|---|
 | `cairn-store-memory` | none | tests, single-process experiments |
 | `cairn-store-postgres` | Postgres over JDBC | the default |
-| `cairn-store-dbos` | [DBOS](https://github.com/dbos-inc) via `dbos4s` | teams already running DBOS |
+| `cairn-store-dbos` | [DBOS](https://github.com/dbos-inc) via `dbos4s` | planned, not built |
 
 **Connections.** `cairn-store-postgres` opens two pools per store: the main one
 (`maxPoolSize`, default 10) and a lease pool for the run-lease heartbeat
@@ -236,8 +236,8 @@ check exactly that for the stores in this repository.
 ## Relationship to other tools
 
 cairn is not a durable execution engine and does not try to be one. Temporal,
-Restate and DBOS solve persistence and replay, and `cairn-store-dbos` delegates
-to DBOS rather than competing with it. cairn is the layer above: typed agent
+Restate and DBOS solve persistence and replay, and the planned `cairn-store-dbos`
+would delegate to DBOS rather than compete with it. cairn is the layer above: typed agent
 orchestration, budgets, model tiering, fail-closed verification, approval gates.
 
 The closest analogue is LangGraph, which has no JVM equivalent. The difference

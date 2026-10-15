@@ -16,29 +16,31 @@ Facts are from the repository as of this note; items marked "to verify" were not
 4. **The example's pin.** `examples/src/main/scala/cairn/examples/ClaimsExample.scala` pins `0.1.0-SNAPSHOT`, and
    `ClaimsExampleSpec` asserts exactly that. At release both change to `0.1.0`: the header and the spec's
    expected value. After the first publish the example should run from a clean checkout with no `publishLocal`.
-5. **License.** README and `build.sbt` say Apache 2.0, but there is no `LICENSE` file in the repository. Add the
-   standard Apache-2.0 text. (Source headers are not required by the license; not proposed.)
-6. **Publishing credentials** (`sbt-ci-release`): GPG signing key and passphrase, and Sonatype credentials, as CI
-   secrets. To verify: Sonatype's current hosting (the Central Publisher Portal replaced the old OSSRH), whether
-   `sbt-ci-release` 1.11.2 on sbt 2 publishes to it, and namespace verification for `io.github.olehbohatyi`. There is
-   no CI configuration (`.github/workflows`) in the repository at all yet: the release needs a workflow that runs
-   `testFast` (no Docker needed) or `testAll` (Docker, available on GitHub's Ubuntu runners; to verify) and then
-   `ci-release` on a tag.
+5. **License.** Done: `LICENSE` is the standard Apache-2.0 text (11358 bytes, downloaded from
+   https://www.apache.org/licenses/LICENSE-2.0.txt), matching the README and `build.sbt`. Source headers are not
+   required by the license and are not proposed.
+6. **Publishing credentials** (`sbt-ci-release`). Checked against the plugin's own README today: Sonatype's legacy
+   OSSRH endpoint was sunset on 2025-06-30; publishing goes through the Central Portal, which needs sbt 1.11.x or
+   later and sbt-ci-release 1.11.0 or later (the build has 1.11.2). CI secrets: `PGP_SECRET`, `PGP_PASSPHRASE`,
+   `SONATYPE_USERNAME` and `SONATYPE_PASSWORD`, the last two being the parts of a Central Portal user token and not
+   the account password. Still to verify: that the plugin publishes from sbt 2 as the build uses it, which only a
+   real tag push shows, and the namespace verification of `io.github.olehbohatyi` on the portal. There is no CI
+   configuration (`.github/workflows`) in the repository at all yet.
 7. **Docs build.** `sbt docs/mdoc` has not been run in this work; `docs/index.md` is the only page. Run it, and
    decide whether the README snippets that `ReadmeApiSpec` ties should instead be mdoc (CLAUDE.md names mdoc for
    this).
 8. **README status.** Line 7 says "Nothing is published yet. This README describes the target API and is written
    before the implementation". Both halves are now wrong or about to be. Update at release; until then keep the
    "What exists today" section as the honest part.
-9. **`cairn-store-dbos`.** The module has no implementation: its only file is an 8-line scaffold spec. The README's
-   module table lists it as "teams already running DBOS" and "Relationship to other tools" says it delegates to
-   DBOS. Recommendation: mark it "planned, not built" in both places (or drop the row), and do not publish an empty
-   artifact. It cannot be verified to this project's standard without a DBOS setup, and nothing in 0.1.0 depends on
+9. **`cairn-store-dbos`.** No implementation: its only file is an 8-line scaffold spec. Done: its build project now has
+   `publish / skip := true`, so 0.1.0 cannot publish an empty artifact. Also done: the README module table says "planned, not built" and the
+   "Relationship to other tools" paragraph says "planned". Not verifiable to this project's standard without a DBOS setup, and nothing in 0.1.0 depends on
    it. The positioning question (why not Temporal's SDK) stays open and is independent.
 10. **The `Node.Effect` currency field.** See `notes/currency-field.md`. Decide before 0.1.0 if at all: a later bump
     strands any suspended run that exists by then.
-11. **CI and Docker.** `testAll` is `;test` over the root aggregate and includes the Docker specs; `testFast` is the
-    offline set and, for `examples`, runs only its two offline specs. Nothing runs either in CI yet.
+11. **CI and Docker.** CI target: `testFast` (offline; for `examples` it runs only `ClaimsExampleSpec`). `testAll` is
+    `;test` over the root aggregate and needs Docker (`storePostgres`, `ClaimsAcceptanceSpec`): run it by hand
+    before a release, and in CI only if the runner has Docker. Nothing runs either in CI yet.
 12. **Known limits to put in front of users** (all in CLAUDE.md, none in the README yet beyond the yield rule):
     the idempotency-key open window, the single-currency assumption, `FanOut` budget overshoot, one `RunId` per
     graph invocation, rebinding on any graph change under a live `RunId`, and the lease floor.
