@@ -50,8 +50,10 @@ from the plan while building:
   (1, 1, 1, 1, 0); 4 checkpoints; `costs` sum 4650; one pending gate; lease free.
 - P2 met: `Listed(live = 1, stale = 0)` from a store opened over new pools.
 - P3 met: `Ran(Right(ClaimDecision(true, 7560, ...)))`; counts (1, 1, 1, 1, 1); 5 checkpoints; 4650; one audit row; lease free.
-- P4 met: `Right`, 5 checkpoints, 4650, no pending gate, and the gate's stored state is `NotRequired` (this last
-  assertion was added after the first green run, which had checked only "no pending gate").
+- P4 met: `Right`, 5 checkpoints, 4650, no pending gate, and the gate's stored state is `NotRequired`. The
+  prediction already said `NotRequired`; the first version of the spec checked only "no pending gate", which was
+  weaker than the prediction, and the assertion was added after that first green run. The first green run
+  therefore did not verify P4 in full.
 - P5 met: one `Ran(Right(_))`, one `DecidedButBusy("pod-1", _, false)`; settle ran once; counts (1, 1, 1, 1, 1); 5 checkpoints; one audit row.
 - P6 met: `NotApplied(AlreadyDecided(state with status Granted))`.
 - P7 met: `BudgetExceeded(4650, 3000)`; 1 checkpoint; counts (1, 0, 0, 0, 0); the rerun under 0.01 USD is `Left`
@@ -75,3 +77,26 @@ Found while building, none a library defect:
   snapshot metadata first (the "Failed to download" lines) and then resolves from `~/.ivy2/local`.
 - `testFast` runs `examples/testOnly` on the two offline specs only, because the acceptance spec needs Docker.
 - Docker Desktop was not running; it was started to run the spec.
+
+## What could have been wrong
+
+Specific enough to fail on a wrong number or shape (exact values or counts): P1 (counts 1,1,1,1,0, 4 checkpoints,
+4650), P3 (counts 1,1,1,1,1, 5 checkpoints, 4650, one audit row, `approved` and payout), P4 (5 checkpoints, 4650,
+`NotRequired`), P5 (one `Ran`, one `DecidedButBusy` with holder and `mayHavePartlyRun = false`, settle once,
+5 checkpoints, one audit row), P7 (`BudgetExceeded(4650, 3000)`, 1 checkpoint, counts, 4 after the rerun), P8
+(`WouldExceedBudget(2560, 2000)`, 0 checkpoints, 0 calls). Less specific, "it works" with a shape: P2 (live 1,
+stale 0), P6 (a constructor and a status), P9 (an error type) and P10 ("prints a suspension line and an
+approved-decision line").
+
+What the example does and does not show. The spend figures follow from token counts the fixture's author chose
+(4000 in, 130 out), so P1, P3, P7 and P8 check the integration of `Model.cost`, the commit of spend, the
+summation in `costs` and the budget comparison, each of which has its own tests; they say nothing about a
+provider's responses. The example shows that the mechanisms work together, not provider fidelity.
+
+Exercised: extract on replay, fan-out, a code `Verify`, a gate (held and not required), a budget (refusal before
+the call and a crossing after the commit), the run lease (taken, contended, released), `runOrSuspend` and
+`resume`, a pool restart, write-once replay of committed nodes. Not exercised: `Loop`; a failing `Verify`
+(the judge always passes here); a `Deny` that stops the run (P6 sends the opposite decision after a grant, not a
+denial first); a crash in the middle of a graph (the restart is at the gate, between two runs, not a kill during
+one); `GraphVersion`, `rebind` and `adoptOrphan`; a failing fan-out branch; tiering; a model-judged `Verify`.
+The pool restart is in `ClaimsAcceptanceSpec`, not in the example file, which uses the in-memory store.

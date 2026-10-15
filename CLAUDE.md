@@ -508,6 +508,10 @@ sbt docs/mdoc     build and typecheck documentation
 `publishLocal` at `0.1.0-SNAPSHOT`; the build's own version is dynver) and `ClaimsAcceptanceSpec`, which
 runs it on Postgres and needs Docker. Its predictions and verdicts are in `measurements/claims-predictions.md`.
 On a case-insensitive file system do not give an `@main` the name of an object in the same file.
+The example shows that the mechanisms work together, not provider fidelity: its spend follows from token counts
+the fixture's author chose. What it exercises and what it does not is listed in the predictions file. The repository
+has no CI configuration yet and no `LICENSE` file; `testAll` (`;test` over every module) includes the Docker spec,
+and `testFast` is the offline set a CI without Docker would run.
 
 ## Open decisions
 
