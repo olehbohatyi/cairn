@@ -77,6 +77,7 @@ lazy val storeDbos = project
   .settings(commonSettings)
   .settings(
     name := "cairn-store-dbos",
+    publish / skip := true, // no implementation yet: an empty artifact must not be published
     libraryDependencies ++= Dependencies.storeDbos
   )
 
@@ -95,6 +96,7 @@ lazy val examples = project
   .settings(commonSettings)
   .settings(
     name := "cairn-examples",
+    Compile / unmanagedResourceDirectories += baseDirectory.value / "fixtures",
     publish / skip := true,
     libraryDependencies ++= Dependencies.examples
   )
@@ -116,5 +118,5 @@ addCommandAlias("lint", ";scalafmtCheckAll;scalafixAll --check")
 addCommandAlias("testAll", ";test")
 addCommandAlias(
   "testFast",
-  ";core/test;llm/test;storeMemory/test;storeDbos/test;testkit/test;examples/testOnly cairn.examples.ClaimsExampleSpec cairn.examples.ExamplesScaffoldSpec"
+  ";core/test;llm/test;storeMemory/test;storeDbos/test;testkit/test;examples/testOnly cairn.examples.ClaimsExampleSpec"
 )

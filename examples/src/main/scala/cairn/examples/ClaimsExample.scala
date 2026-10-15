@@ -3,6 +3,7 @@
 //> using dep io.github.olehbohatyi::cairn-llm:0.1.0-SNAPSHOT
 //> using dep io.github.olehbohatyi::cairn-store-memory:0.1.0-SNAPSHOT
 //> using dep io.github.olehbohatyi::cairn-testkit:0.1.0-SNAPSHOT
+//> using resourceDir ../../../../../fixtures
 
 package cairn.examples
 
@@ -18,10 +19,10 @@ import zio.schema.{DeriveSchema, Schema}
  * the payout in parallel, have deterministic code audit the decision, hold anything above 5000 for
  * a human, then settle. The model answers from a recorded fixture, so this runs offline.
  *
- * Run it: `sbt publishLocal`, then
- * `scala-cli run examples/src/main/scala/cairn/examples/ClaimsExample.scala`.
- * `ClaimsAcceptanceSpec` runs the same graph against Postgres and checks the first lines of this
- * file.
+ * Run it from any directory: publish the modules (`sbt publishLocal` at `0.1.0-SNAPSHOT`), then
+ * `scala-cli run path/to/ClaimsExample.scala`. The recorded model answers are read from the
+ * `fixtures` resource directory named in the header. `ClaimsAcceptanceSpec` runs the same graph
+ * against Postgres and checks the first lines of this file.
  */
 final case class ClaimRequest(id: String, text: String)
 final case class ClaimData(policyId: String, amount: Int, cause: String)
@@ -37,7 +38,8 @@ object ClaimsExample:
   given Schema[ClaimDecision] = DeriveSchema.gen[ClaimDecision]
 
   /**
-   * What a test hooks into the nodes to count executions; the example itself passes `Hooks.none`.
+   * TEST SEAM, not part of the pattern: the specs hook into the nodes to count executions. The
+   * example itself runs `graph`, which passes `Hooks.none`.
    */
   final case class Hooks(
       onFraud: UIO[Unit],
@@ -56,7 +58,11 @@ object ClaimsExample:
       .withMaxTokens(512)
       .structured[ClaimRequest, ClaimData]("extract")(r => s"Extract the claim as JSON: ${r.text}")
 
-  def graph(hooks: Hooks): Claims =
+  /** The claims graph. */
+  val graph: Claims = build(Hooks.none)
+
+  /** `graph` with the test seam; the specs use it to count node executions. */
+  private[examples] def build(hooks: Hooks): Claims =
     val fraud = Node.Effect[LlmClient, LlmError, ClaimData, Fraud](
       NodeId("fraud"),
       d => hooks.onFraud.as(Fraud(d.amount % 7)),
@@ -70,12 +76,12 @@ object ClaimsExample:
     val assess = Node.FanOut[LlmClient, LlmError, ClaimData, ClaimDecision](
       NodeId("assess"),
       NonEmptyChunk(fraud, estimate),
-      {
-        case Chunk(f: Fraud, e: Estimate) =>
-          ClaimDecision(f.score < 5, e.payout, s"fraud score ${f.score}, payout ${e.payout}")
-        // unreachable: the branches above are the only ones; an impossible join would be a bug here
-        case other => ClaimDecision(false, 0, s"unexpected branch results: $other")
-      }
+      // the two branches above are the only ones; a different shape is a bug and dies loudly
+      // (a MatchError) instead of becoming a quiet decision
+      parts =>
+        (parts: @unchecked) match
+          case Chunk(f: Fraud, e: Estimate) =>
+            ClaimDecision(f.score < 5, e.payout, s"fraud score ${f.score}, payout ${e.payout}")
     )
     // deterministic, not a model: invariant 7
     val audit = Node.Verify[LlmClient, LlmError, ClaimData, ClaimDecision](
@@ -103,12 +109,12 @@ object ClaimsExample:
   val small = ClaimRequest("claim-small", "A fence panel of policy P-2 blew down; 1200 euros.")
 
   /** Run `request` until it finishes or holds at the gate, then approve and finish it. */
-  def run(fixture: String = "examples/fixtures/claims.json"): ZIO[Any, Any, Unit] =
+  def run(fixture: Option[String] = None): ZIO[Any, Any, Unit] =
     (for
       store <- InMemoryStore.make
       env = ZEnvironment[CheckpointStore](store)
       first <- Interpreter
-        .runOrSuspend(graph(Hooks.none), big, RunId(big.id))
+        .runOrSuspend(graph, big, RunId(big.id))
         .provideSomeEnvironment[LlmClient](_ ++ env)
       suspended <- ZIO.fromOption(first.left.toOption).orElseFail("expected the gate to hold")
       _ <- Console.printLine(s"suspended at ${suspended.pending.map(_.key.value).mkString(", ")}")
@@ -117,10 +123,30 @@ object ClaimsExample:
         case PendingResult.Listed(live, _) => ZIO.succeed(live.head)
         case PendingResult.RunNotBound => ZIO.fail("run not bound")
       resumed <- Interpreter
-        .resume(graph(Hooks.none), big, RunId(big.id), gate, Decision.Grant, "alice", None)
+        .resume(graph, big, RunId(big.id), gate, Decision.Grant, "alice", None)
         .provideSomeEnvironment[LlmClient](_ ++ env)
       _ <- Console.printLine(s"resumed: $resumed")
-    yield ()).provideSomeLayer(RecordingLlmClient.replay(fixture))
+    yield ()).provideSomeLayer(
+      ZLayer.fromZIO(fixturePath(fixture)).flatMap(p => RecordingLlmClient.replay(p.get[String]))
+    )
+
+  /** The given file, or the `claims.json` resource copied to a temporary file. */
+  private def fixturePath(requested: Option[String]): Task[String] =
+    requested match
+      case Some(path) => ZIO.succeed(path)
+      case None =>
+        ZIO
+          .fromOption(Option(getClass.getResourceAsStream("/claims.json")))
+          .orElseFail(new java.io.FileNotFoundException("the claims.json resource"))
+          .flatMap(in =>
+            ZIO.attemptBlocking {
+              val tmp = java.nio.file.Files.createTempFile("claims", ".json")
+              scala.util.Using.resource(in)(i =>
+                java.nio.file.Files.copy(i, tmp, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+              )
+              tmp.toString
+            }
+          )
 
 @main def claims(): Unit =
   Unsafe.unsafe(implicit u =>

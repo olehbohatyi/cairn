@@ -10,3 +10,6 @@ project/metals.sbt
 *.class
 *.log
 .DS_Store
+
+# scala-cli output next to the example
+.scala-build/

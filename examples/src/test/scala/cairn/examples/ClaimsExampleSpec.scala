@@ -36,12 +36,18 @@ object ClaimsExampleSpec extends ZIOSpecDefault:
   def spec = suite("the runnable claims example")(
     test("holds at the gate, then finishes once approved, in memory") {
       for
-        _ <- ClaimsExample.run(findUp("examples/fixtures/claims.json"))
+        _ <- ClaimsExample.run(Some(findUp("examples/fixtures/claims.json")))
         out <- TestConsole.output
       yield assertTrue(
         out.exists(_.startsWith("suspended at ")),
         out.exists(l => l.startsWith("resumed: ") && l.contains("ClaimDecision(true,7560"))
       )
+    },
+    test("without a path it reads the fixture from the classpath, so no working directory matters") {
+      for
+        _ <- ClaimsExample.run()
+        out <- TestConsole.output
+      yield assertTrue(out.exists(_.startsWith("suspended at ")))
     },
     test("its scala-cli header names the build's Scala and one cairn version") {
       for

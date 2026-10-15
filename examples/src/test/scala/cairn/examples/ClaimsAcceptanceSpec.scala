@@ -136,7 +136,7 @@ object ClaimsAcceptanceSpec extends ZIOSpecDefault:
             env = llm ++ ZEnvironment(store)
             r <- RunLease
               .within(lease("pod-1"))(
-                Interpreter.runOrSuspend(graph(hooks(counts)), big, runId)
+                Interpreter.runOrSuspend(build(hooks(counts)), big, runId)
               )
               .provideEnvironment(env)
             n <- checkpointsOf(store, runId)
@@ -160,7 +160,7 @@ object ClaimsAcceptanceSpec extends ZIOSpecDefault:
             resumed <- RunLease
               .within(lease("pod-2"))(
                 Interpreter.resume(
-                  graph(hooks(counts)),
+                  build(hooks(counts)),
                   big,
                   runId,
                   gate._1.head,
@@ -213,7 +213,7 @@ object ClaimsAcceptanceSpec extends ZIOSpecDefault:
             env = llm ++ ZEnvironment(store)
             r <- RunLease
               .within(lease("pod-1"))(
-                Interpreter.runOrSuspend(graph(hooks(counts)), small, runId)
+                Interpreter.runOrSuspend(build(hooks(counts)), small, runId)
               )
               .provideEnvironment(env)
             n <- checkpointsOf(store, runId)
@@ -249,7 +249,7 @@ object ClaimsAcceptanceSpec extends ZIOSpecDefault:
             envB = llm ++ ZEnvironment(storeB)
             _ <- RunLease
               .within(lease("pod-1"))(
-                Interpreter.runOrSuspend(graph(hooks(counts)), big, runId)
+                Interpreter.runOrSuspend(build(hooks(counts)), big, runId)
               )
               .provideEnvironment(envA)
             gate <- GateDecisions.pending(runId).provideEnvironment(ZEnvironment(storeA)).flatMap {
@@ -260,7 +260,7 @@ object ClaimsAcceptanceSpec extends ZIOSpecDefault:
             a <- RunLease
               .within(lease("pod-1"))(
                 Interpreter.resume(
-                  graph(hooks(counts, Some((started, release)))),
+                  build(hooks(counts, Some((started, release)))),
                   big,
                   runId,
                   gate,
@@ -276,7 +276,7 @@ object ClaimsAcceptanceSpec extends ZIOSpecDefault:
             b <- RunLease
               .within(lease("pod-2"))(
                 Interpreter
-                  .resume(graph(hooks(counts)), big, runId, gate, Decision.Grant, "alice", None)
+                  .resume(build(hooks(counts)), big, runId, gate, Decision.Grant, "alice", None)
               )
               .provideEnvironment(envB)
             _ <- release.succeed(())
@@ -285,7 +285,7 @@ object ClaimsAcceptanceSpec extends ZIOSpecDefault:
             opposite <- RunLease
               .within(lease("pod-2"))(
                 Interpreter
-                  .resume(graph(hooks(counts)), big, runId, gate, Decision.Deny, "bob", None)
+                  .resume(build(hooks(counts)), big, runId, gate, Decision.Deny, "bob", None)
               )
               .provideEnvironment(envB)
             n <- checkpointsOf(storeA, runId)
@@ -324,7 +324,7 @@ object ClaimsAcceptanceSpec extends ZIOSpecDefault:
             first <- Budget
               .within(Budget.usd(0.003))(
                 RunLease.within(lease("pod-1"))(
-                  Interpreter.runOrSuspend(graph(hooks(counts)), big, runId)
+                  Interpreter.runOrSuspend(build(hooks(counts)), big, runId)
                 )
               )
               .provideEnvironment(env)
@@ -334,7 +334,7 @@ object ClaimsAcceptanceSpec extends ZIOSpecDefault:
             second <- Budget
               .within(Budget.usd(0.01))(
                 RunLease.within(lease("pod-1"))(
-                  Interpreter.runOrSuspend(graph(hooks(counts)), big, runId)
+                  Interpreter.runOrSuspend(build(hooks(counts)), big, runId)
                 )
               )
               .provideEnvironment(env)
@@ -369,7 +369,7 @@ object ClaimsAcceptanceSpec extends ZIOSpecDefault:
             r <- Budget
               .within(Budget.usd(0.002))(
                 RunLease.within(lease("pod-1"))(
-                  Interpreter.runOrSuspend(graph(hooks(counts)), big, runId)
+                  Interpreter.runOrSuspend(build(hooks(counts)), big, runId)
                 )
               )
               .provideEnvironment(env)
