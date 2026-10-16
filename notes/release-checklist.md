@@ -10,8 +10,9 @@ Facts are from the repository as of this note; items marked "to verify" were not
    3.3 LTS. The revisit trigger written there is "before 1.0". Make it concrete: revisit when the first user on 3.3
    asks, or at 0.3, whichever is first. Measured: `core`, `llm`, `storeMemory`, `storePostgres` and `testkit` all
    compile (main code only; no tests were run) on Scala 3.3.8 (`sbt "++ 3.3.8!; core/compile; ..."`), so publishing
-   from 3.3.8, which 3.3 through 3.9 consumers can read, looks possible; whether the tests pass on 3.3.8 is not
-   known.
+   from 3.3.8, which 3.3 through 3.9 consumers can read, looks possible. Beyond compilation, `core`'s own 71 tests pass on
+   3.3.8 (`++ 3.3.8!; core/testOnly cairn.*`). Not run on 3.3.8: the tests of `llm` (structured-output derivation),
+   `storeMemory`, `storePostgres`, `testkit` and `examples`.
 3. **Version scheme.** `sbt-ci-release` with dynver: a tag `v0.1.0` yields `0.1.0`; untagged builds are
    `0.0.0+N-<sha>+<date>-SNAPSHOT`. That is why the example needs a manual `0.1.0-SNAPSHOT` override today. Decide
    explicit tags (recommended: it is what `sbt-ci-release` does) and say so in CLAUDE.md.
@@ -28,8 +29,11 @@ Facts are from the repository as of this note; items marked "to verify" were not
    the account password. Still to verify: that the plugin publishes from sbt 2 as the build uses it, which only a
    real tag push shows, and the namespace verification of `io.github.olehbohatyi` on the portal. There is no CI
    configuration (`.github/workflows`) in the repository at all yet.
-6b. **POM metadata.** Central needs `homepage`, `licenses`, `developers` and `scmInfo`. `build.sbt` sets the first
-   three; `scmInfo` is not set. Add it.
+6a. **Pre-release first (decided, awaiting your sign-off).** Central releases cannot be deleted, and two things are
+   unproven until a real publish: `sbt-ci-release` 1.11.2 on sbt 2, and namespace verification. Publish `v0.1.0-RC1`
+   first and make `v0.1.0` the second tag. The example's pin and `ClaimsExampleSpec`'s expected version follow
+   whichever version is published; the README status line changes at the same time.
+6b. **POM metadata.** Central needs `homepage`, `licenses`, `developers` and `scmInfo`. `build.sbt` now sets all four.
 6c. **Which projects publish.** By `publish / skip`: `root`, `cairn-store-dbos`, `cairn-examples` and `cairn-docs`
    skip; `cairn-core`, `cairn-llm`, `cairn-store-memory`, `cairn-store-postgres` and `cairn-testkit` publish.
    `testkit` should publish (the README promises `RecordingLlmClient`); `examples` should not. `cairn-testkit`
@@ -44,12 +48,16 @@ Facts are from the repository as of this note; items marked "to verify" were not
    `publish / skip := true`, so 0.1.0 cannot publish an empty artifact. Also done: the README module table says "planned, not built" and the
    "Relationship to other tools" paragraph says "planned". Not verifiable to this project's standard without a DBOS setup, and nothing in 0.1.0 depends on
    it. The positioning question (why not Temporal's SDK) stays open and is independent.
+9b. **The example's mutation evidence.** The "committed nodes re-executed (replay ignored)" mutation is caught by
+    `ClaimsAcceptanceSpec` (P1-P3, P5-P6, P7); the full table is in `measurements/claims-predictions.md`.
 10. **The `Node.Effect` currency field.** See `notes/currency-field.md`. Decide before 0.1.0 if at all: a later bump
     strands any suspended run that exists by then.
-11. **CI and Docker.** CI target: `testFast` (offline; for `examples` it runs only `ClaimsExampleSpec`). `testAll` is
-    `;test` over the root aggregate and needs Docker (`storePostgres`, `ClaimsAcceptanceSpec`): run it by hand
-    before a release, and in CI only if the runner has Docker. Nothing runs either in CI yet.
+11. **CI and Docker.** `.github/workflows/ci.yml` runs `sbt lint` and `testFast` (offline; for `examples` only
+    `ClaimsExampleSpec`) on push and pull request, and `testAll` only when started by hand with the `all` input
+    (ubuntu runners have Docker; to verify). The workflow is untested: the first push is its test. `testAll`
+    (`;test` over the root aggregate) needs Docker (`storePostgres`, `ClaimsAcceptanceSpec`) and is run by hand
+    before any tag.
 12. **Known limits to put in front of users.** Done in the README ("Known limits"): the idempotency-key open window,
-    the single-currency assumption, `FanOut` budget overshoot, and graph changes under a live `RunId`. Still
-    only in CLAUDE.md: the lease floor and the reach of the claim and socket timeouts.
+    the single-currency assumption, `FanOut` budget overshoot, graph changes under a live `RunId`, and leases.
+    That section is not tied to any test.
 13. **Unverified until a real tag push:** publishing from sbt 2 with `sbt-ci-release`, and namespace verification.

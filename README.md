@@ -4,9 +4,9 @@ Durable, typed orchestration for LLM workflows on ZIO.
 
 > Your agent crashed at step four. It resumes at step four.
 
-**Status: pre-release.** Nothing is published yet. This README describes the
-target API and is written before the implementation, deliberately — if an
-example here is awkward to write, the API is wrong. Expect breakage through 0.x.
+**Status: pre-release.** Nothing is published yet, and the API is unstable through 0.x. The builder
+example just below (`Graph[...]`, `.node`, `.approvalGate`) is the target and is not built; "What exists today"
+shows the API you can call now, and "Known limits" says where it stops.
 
 ## The problem
 
@@ -159,6 +159,9 @@ Nothing was measured at the defaults (30 s lease, 5 s margin); treat the rule, n
   time, after the first priced node has committed its spend, and fails the run with `BudgetCurrencyMismatch`.
 - **`FanOut` can overshoot a budget.** Branches spend concurrently and each is checked after its own commit, so a run
   can pass the ceiling by up to one node per branch in flight.
+- **Leases.** A run with a gate holds a lease, renewed by a heartbeat on two threads of its own. A lease under 3 s is
+  refused unless you allow it, a claim that hangs fails after its timeout, and a node that never yields can run past
+  the lease (see above). The 30 s default lease is an inference from measurements at 0.5 to 1.2 s, not a measurement.
 - **Changing a graph under a live `RunId`.** A run is bound to its graph. Renaming, adding or removing a node, or
   changing an output type, is refused until an operator rebinds the run. A rebind keeps committed checkpoints but
   does not move keys, so wrapping an existing node moves its key and it runs, and bills, again. A change inside a

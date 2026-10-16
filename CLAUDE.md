@@ -492,6 +492,10 @@ judge's first word — that bug silently broke the fail-safe default once alread
   first, then implement. If the example is awkward to write, the API is wrong.
 - Do not add a dependency to `core` without asking.
 - Do not invent a new node constructor without asking.
+- Only the "What exists today" snippet in the README is tied to a test (`ReadmeApiSpec`); every other README claim,
+  "Known limits" included, can drift without a test failing. Check them when the code they describe changes.
+- After any sbt `++` switch run `sbt shutdown`: the server keeps the switched Scala version and the next command
+  fails on broken class files.
 - One writer per working tree at a time. Two sessions committing to one tree is how
   three commits arrived unreviewed; if another session is active, stop and say so.
 

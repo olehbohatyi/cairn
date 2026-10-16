@@ -4,6 +4,12 @@ ThisBuild / scalaVersion := scala3Version
 ThisBuild / organization := "io.github.olehbohatyi"
 ThisBuild / homepage := Some(url("https://github.com/olehbohatyi/cairn"))
 ThisBuild / licenses := Seq("Apache-2.0" -> url("https://www.apache.org/licenses/LICENSE-2.0"))
+ThisBuild / scmInfo := Some(
+  ScmInfo(
+    url("https://github.com/olehbohatyi/cairn"),
+    "scm:git:git@github.com:olehbohatyi/cairn.git"
+  )
+)
 ThisBuild / developers := List(
   Developer("olehbohatyi", "Oleh Bohatyi", "olehbohatyi@gmail.com", url("https://github.com/olehbohatyi"))
 )

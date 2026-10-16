@@ -1,0 +1,43 @@
+# Untested: written without being able to run GitHub Actions. The first push is the test.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      all:
+        description: "Also run testAll (needs Docker, which ubuntu runners have)"
+        type: boolean
+        default: false
+
+jobs:
+  fast:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: sbt
+      - uses: sbt/setup-sbt@v1
+      - name: lint
+        run: sbt lint
+      - name: testFast (offline, no Docker)
+        run: sbt testFast
+
+  all:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.all }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: sbt
+      - uses: sbt/setup-sbt@v1
+      - name: testAll (Docker)
+        run: sbt testAll
