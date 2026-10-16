@@ -228,3 +228,40 @@ Now exercised in addition to rounds 1 and 2: a failing fan-out branch with a rer
 is terminal. Still not exercised: a process kill, `GraphVersion`, `rebind`, `adoptOrphan`, tiering, a model-judged
 `Verify`, and recovery from a denial by `delete` (the fixture holds one response per request, so a deleted run cannot
 extract again).
+
+---
+
+# Round 4: `GraphVersion`, `rebind` and `adoptOrphan` (predictions written before the code)
+
+Committed before the example's `build` takes a settle node id, and before the acceptance spec gains these tests.
+Same setup; counts (llm, fraud, estimate, judge, settle), where `settle` counts executions of the node after the gate
+under whichever id it has. Positions: the node after the gate is `claim#1/settle` (renamed: `claim#1/payout`), and
+`extract` is `claim#0/review#0/extract`.
+
+P20. BIG run under `GraphVersion` claims@1: `Left(Suspended)`, counts (1, 1, 1, 1, 0). The run's binding carries
+     `Some(claims@1)`.
+P21. `resume` with a Grant under claims@2 (same structure): the run is refused with
+     `DecidedButFailed(StoreFailed(_, VersionMismatch(runId, Some(claims@1), Some(claims@2), structure = Same)))`. The
+     decision IS recorded (one audit row) though the run refused. Nothing ran: settle 0.
+     `resume` with the same Grant under no version at all: refused the same way, with `supplied = None`, still one
+     audit row. `resume` with the same Grant under claims@1: `Ran(Right(decision))` (the retried decision proceeds),
+     settle 1, counts (1, 1, 1, 1, 1), 5 checkpoints.
+P22. Same version, changed structure: a run under claims@1 resumed with the node after the gate renamed to `payout`,
+     under claims@1: refused as `DecidedButFailed(StoreFailed(_, GraphMismatch(runId, c)))` and not as a version
+     mismatch; `c` has a `Missing` at `claim#1/settle` and an `Extra` at `claim#1/payout`.
+P23. Rebind. BIG suspended, unversioned. `resume` with a Grant on a graph whose node after the gate is renamed to
+     `payout`: `DecidedButFailed(StoreFailed(_, GraphMismatch(...)))` with `Missing claim#1/settle` and
+     `Extra claim#1/payout`; one audit row; nothing ran (settle 0). `GraphBinding.rebind(runId, renamedGraph,
+     currentBound, Some(reason))` is `Rebound(overridden, written)` with `overridden` not `Same` and containing that
+     Missing/Extra, and `written.version` empty. `resume` again with the same Grant: `Ran(Right(_))`. Counts
+     (1, 1, 1, 1, 1): extract, fraud, estimate and the judge are not run again; the renamed node ran once.
+     5 checkpoints, `costs` 4650. `rebindHistory` has exactly one record: kind `Rebind`, the given reason, old and new
+     fingerprints different. A second `rebind` with the old `expected` is `Stale(Some(<the new bound>))` and the history
+     stays at one.
+P24. Adopt. A checkpoint for `extract` is written into the store by hand (the right key, a `ClaimData` for the BIG
+     claim, no cost) and no binding exists. `runOrSuspend`: `StoreFailed(_, BindingMissing(runId))`, nothing ran, counts
+     (0, 0, 0, 0, 0). `GraphBinding.adoptOrphan(runId, graph, "restored from a backup")` is `Adopted`. The run then
+     gives `Left(Suspended)` with llm 0 (extract replayed from the hand-written checkpoint, which this graph never
+     wrote: the caller vouches), fraud 1, estimate 1, judge 1; 4 checkpoints; `costs` 0 (the hand-written row has no
+     cost). A second `adoptOrphan` is `NotOrphaned(Some(bound))`. `rebindHistory` has one record, kind `Adopt`, with the
+     reason.
