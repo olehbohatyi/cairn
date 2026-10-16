@@ -265,3 +265,33 @@ P24. Adopt. A checkpoint for `extract` is written into the store by hand (the ri
      wrote: the caller vouches), fraud 1, estimate 1, judge 1; 4 checkpoints; `costs` 0 (the hand-written row has no
      cost). A second `adoptOrphan` is `NotOrphaned(Some(bound))`. `rebindHistory` has one record, kind `Adopt`, with the
      reason.
+
+## Round 4 verdicts
+
+Run 2026-10-17 against Postgres 16, `ClaimsAcceptanceSpec` (now 15 tests). P20 to P24 were met on the first run.
+
+- P20 met: `Left(Suspended)` under claims@1; counts (1, 1, 1, 1, 0); the stored binding carries `Some(claims@1)`.
+- P21 met: under claims@2 the resume is `DecidedButFailed(StoreFailed(_, VersionMismatch(_, Some(claims@1), Some(claims@2),
+  Same)))`; the Grant IS recorded (one audit row) though the run refused; settle 0. With no version: the same with
+  `supplied = None`, still one audit row. Under claims@1 the retried Grant proceeds: `Ran(Right(_))`, counts (1, 1, 1, 1, 1),
+  5 checkpoints.
+- P22 met: the same version with the node after the gate renamed is a `GraphMismatch`, not a version mismatch. The
+  comparison, as the library writes it: `Different(Chunk(Missing(["claim#1","settle"]), Extra(["claim#1","payout"])), 0)`.
+  (The prediction wrote the positions as `claim#1/settle`; the stored form is the JSON array of segments. Same position.)
+- P23 met: the renamed graph is refused after the Grant is recorded (one audit row, nothing ran); `rebind` is `Rebound` with
+  the Missing/Extra above and no version; the retried Grant then gives `Ran(Right(_))` with counts (1, 1, 1, 1, 1),
+  5 checkpoints and `costs` 4650, so extract was not re-billed; `rebindHistory` has one `Rebind` record with the given reason
+  and different old and new fingerprints; a second `rebind` with the old `expected` is `Stale(Some(_))` and the history stays at one.
+- P24 met: `BindingMissing`, counts all 0; `adoptOrphan` is `Adopted`; the run then suspends at the gate with llm 0
+  (extract replayed from the hand-written checkpoint), fraud, estimate and judge 1 each; 4 checkpoints; `costs` 0; a second
+  `adoptOrphan` is `NotOrphaned(Some(_))`; one `Adopt` record with the reason.
+
+Worth stating plainly: P21 shows that `resume` records the decision first and the run is refused afterwards, so a version
+or graph mismatch leaves a recorded decision with no run behind it. The decision stands and the retry under the right
+version, or after a rebind, proceeds; but a caller that reads `DecidedButFailed` as "nothing happened" is wrong.
+
+Mutations (each caught): the version comparison skipped (P20-P22 fail); a structure mismatch ignored (P22 and P23 fail);
+an orphan treated as fresh (P24 fails); `rebind` writing the old binding back (P23 fails).
+
+Now exercised in addition: `GraphVersion`, `rebind` (including a stale one) and `adoptOrphan`. Still not exercised: a process
+kill, tiering, a model-judged `Verify`, and recovery from a denial by `delete`.

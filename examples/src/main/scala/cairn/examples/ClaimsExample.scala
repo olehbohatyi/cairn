@@ -68,7 +68,7 @@ object ClaimsExample:
   val graph: Claims = build(Hooks.none)
 
   /** `graph` with the test seam; the specs use it to count node executions. */
-  private[examples] def build(hooks: Hooks): Claims =
+  private[examples] def build(hooks: Hooks, settleId: String = "settle"): Claims =
     val fraud = Node.Effect[LlmClient, LlmError, ClaimData, Fraud](
       NodeId("fraud"),
       d => hooks.onFraud.as(Fraud(d.amount % 7)),
@@ -99,7 +99,7 @@ object ClaimsExample:
     )
     val approve = Node.Gate(NodeId("approve"), audit, (d: ClaimDecision) => d.amount > 5000)
     val settle = Node.Effect[LlmClient, LlmError, ClaimDecision, ClaimDecision](
-      NodeId("settle"),
+      NodeId(settleId),
       d => hooks.beforeSettle.as(d),
       summon
     )

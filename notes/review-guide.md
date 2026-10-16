@@ -60,7 +60,7 @@ A claim with no spec named is checked by nothing, and is marked so.
 8. **The claims example and its predictions.** `examples/src/main/scala/cairn/examples/ClaimsExample.scala`,
    `measurements/claims-predictions.md`. Claims: the mechanisms work together on Postgres with a replayed model.
    Checked by: `ClaimsAcceptanceSpec` (needs Docker), `ClaimsExampleSpec`. Read "What could have been wrong" in the
-   predictions file for what it does not show (no provider fidelity, no process kill, no `rebind`; rounds 2 and 3 added a failing `Verify`, a `Loop`, an interrupted run, a failing fan-out branch and a `Deny`).
+   predictions file for what it does not show (no provider fidelity, no process kill; rounds 2 to 4 added a failing `Verify`, a `Loop`, an interrupted run, a failing fan-out branch, a `Deny`, `GraphVersion`, `rebind` and `adoptOrphan`).
 
 ## Not tied to any test
 

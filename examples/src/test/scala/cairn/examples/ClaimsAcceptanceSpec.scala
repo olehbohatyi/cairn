@@ -11,6 +11,7 @@ import zio.*
 import zio.test.*
 
 import java.nio.file.{Files, Paths}
+import java.time.Instant
 
 /**
  * The claims scenario end to end against real Postgres, with the model answering from a committed
@@ -666,6 +667,260 @@ object ClaimsAcceptanceSpec extends ZIOSpecDefault:
           case _ => false,
         audit2.size == 1,
         snap._5 == 0
+      )
+    },
+    test(
+      "P20 P21 P22 GraphVersion: a closure change is caught by the version, a structure change by the fingerprint"
+    ) {
+      val runId = RunId("claims-version-1")
+      val v1 = GraphVersion.of("claims", "1").toOption.get
+      val v2 = GraphVersion.of("claims", "2").toOption.get
+      for
+        c <- ZIO.service[PostgreSQLContainer]
+        counts <- newCounts
+        out <- ZIO.scoped {
+          for
+            store <- openStore(c)
+            llm <- llmEnv(counts)
+            env = llm ++ ZEnvironment(store)
+            first <- GraphVersion
+              .within(v1)(
+                RunLease.within(lease("pod-1"))(
+                  Interpreter.runOrSuspend(build(hooks(counts)), big, runId)
+                )
+              )
+              .provideEnvironment(env)
+            bound <- die(store.runBinding(runId))
+            gate <- GateDecisions.pending(runId).provideEnvironment(ZEnvironment(store)).flatMap {
+              case PendingResult.Listed(live, _) => ZIO.succeed(live.head)
+              case PendingResult.RunNotBound => ZIO.dieMessage("run not bound")
+            }
+            grant = (graph: Claims) =>
+              Interpreter.resume(graph, big, runId, gate, Decision.Grant, "alice", None)
+            underV2 <- GraphVersion
+              .within(v2)(RunLease.within(lease("pod-1"))(grant(build(hooks(counts)))))
+              .provideEnvironment(env)
+            audit1 <- die(store.gateDecisions(runId))
+            snap1 <- counts.snapshot
+            noVersion <- RunLease
+              .within(lease("pod-1"))(grant(build(hooks(counts))))
+              .provideEnvironment(env)
+            audit2 <- die(store.gateDecisions(runId))
+            renamed <- GraphVersion
+              .within(v1)(RunLease.within(lease("pod-1"))(grant(build(hooks(counts), "payout"))))
+              .provideEnvironment(env)
+            ok <- GraphVersion
+              .within(v1)(RunLease.within(lease("pod-1"))(grant(build(hooks(counts)))))
+              .provideEnvironment(env)
+            n <- checkpointsOf(store, runId)
+          yield (first, bound, underV2, audit1, snap1, noVersion, audit2, renamed, ok, n)
+        }
+        (first, bound, underV2, audit1, snap1, noVersion, audit2, renamed, ok, n) = out
+        snap <- counts.snapshot
+      yield assertTrue(
+        // P20
+        first.isLeft,
+        bound.flatMap(_.version) == Some(v1),
+        // P21
+        underV2 match
+          case Resumed.DecidedButFailed(
+                GraphError.StoreFailed(
+                  _,
+                  StoreError.VersionMismatch(_, Some(a), Some(b), Fingerprint.Comparison.Same)
+                )
+              ) =>
+            a == v1 && b == v2
+          case _ => false,
+        audit1.size == 1,
+        snap1._5 == 0,
+        noVersion match
+          case Resumed.DecidedButFailed(
+                GraphError.StoreFailed(
+                  _,
+                  StoreError.VersionMismatch(_, Some(a), None, Fingerprint.Comparison.Same)
+                )
+              ) =>
+            a == v1
+          case _ => false,
+        audit2.size == 1,
+        // P22: the same version with another structure is a graph mismatch, not a version mismatch
+        renamed match
+          case Resumed.DecidedButFailed(
+                GraphError.StoreFailed(
+                  _,
+                  StoreError.GraphMismatch(_, Fingerprint.Comparison.Different(shown, _))
+                )
+              ) =>
+            shown.exists {
+              case Fingerprint.Difference.Missing(p) => p.contains("settle")
+              case _ => false
+            } && shown.exists {
+              case Fingerprint.Difference.Extra(p) => p.contains("payout")
+              case _ => false
+            }
+          case _ => false,
+        // and the same decision under the right version proceeds
+        ok match
+          case Resumed.Ran(Right(_)) => true
+          case _ => false,
+        snap == (1, 1, 1, 1, 1),
+        n == 5
+      )
+    },
+    test("P23 REBIND: an operator moves the binding after a deploy; committed work is not redone") {
+      val runId = RunId("claims-rebind-1")
+      for
+        c <- ZIO.service[PostgreSQLContainer]
+        counts <- newCounts
+        out <- ZIO.scoped {
+          for
+            store <- openStore(c)
+            llm <- llmEnv(counts)
+            env = llm ++ ZEnvironment(store)
+            _ <- RunLease
+              .within(lease("pod-1"))(Interpreter.runOrSuspend(build(hooks(counts)), big, runId))
+              .provideEnvironment(env)
+            gate <- GateDecisions.pending(runId).provideEnvironment(ZEnvironment(store)).flatMap {
+              case PendingResult.Listed(live, _) => ZIO.succeed(live.head)
+              case PendingResult.RunNotBound => ZIO.dieMessage("run not bound")
+            }
+            renamedGraph = build(hooks(counts), "payout")
+            grant = RunLease
+              .within(lease("pod-2"))(
+                Interpreter.resume(renamedGraph, big, runId, gate, Decision.Grant, "alice", None)
+              )
+              .provideEnvironment(env)
+            refused <- grant
+            audit <- die(store.gateDecisions(runId))
+            snap1 <- counts.snapshot
+            old <- GraphBinding.current(runId).provideEnvironment(ZEnvironment(store))
+            rebound <- GraphBinding
+              .rebind(runId, renamedGraph, old.get, Some("deploy renamed settle to payout"))
+              .provideEnvironment(ZEnvironment(store))
+            resumed <- grant
+            n <- checkpointsOf(store, runId)
+            spent <- die(store.costs(runId))
+            history <- die(store.rebindHistory(runId))
+            stale <- GraphBinding
+              .rebind(runId, renamedGraph, old.get, None)
+              .provideEnvironment(ZEnvironment(store))
+            history2 <- die(store.rebindHistory(runId))
+          yield (
+            refused,
+            audit,
+            snap1,
+            old,
+            rebound,
+            resumed,
+            n,
+            total(spent),
+            history,
+            stale,
+            history2
+          )
+        }
+        (refused, audit, snap1, old, rebound, resumed, n, spent, history, stale, history2) = out
+        snap <- counts.snapshot
+      yield assertTrue(
+        refused match
+          case Resumed.DecidedButFailed(
+                GraphError.StoreFailed(
+                  _,
+                  StoreError.GraphMismatch(_, Fingerprint.Comparison.Different(_, _))
+                )
+              ) =>
+            true
+          case _ => false,
+        audit.size == 1,
+        snap1._5 == 0,
+        rebound match
+          case GraphBinding.RebindResult
+                .Rebound(Fingerprint.Comparison.Different(shown, _), written) =>
+            shown.exists {
+              case Fingerprint.Difference.Missing(p) => p.contains("settle")
+              case _ => false
+            } && shown.exists {
+              case Fingerprint.Difference.Extra(p) => p.contains("payout")
+              case _ => false
+            } && written.version.isEmpty && Some(written) != old
+          case _ => false,
+        resumed match
+          case Resumed.Ran(Right(_)) => true
+          case _ => false,
+        snap == (1, 1, 1, 1, 1),
+        n == 5,
+        spent == 4650L,
+        history.size == 1,
+        history.head.kind == RebindKind.Rebind,
+        history.head.reason.contains("deploy renamed settle to payout"),
+        history.head.old.exists(_.fingerprint != history.head.replacement.fingerprint),
+        stale match
+          case GraphBinding.RebindResult.Stale(Some(_)) => true
+          case _ => false,
+        history2.size == 1
+      )
+    },
+    test(
+      "P24 ADOPT: a run with checkpoints and no binding is refused until an operator vouches for it"
+    ) {
+      val runId = RunId("claims-adopt-1")
+      for
+        c <- ZIO.service[PostgreSQLContainer]
+        counts <- newCounts
+        out <- ZIO.scoped {
+          for
+            store <- openStore(c)
+            llm <- llmEnv(counts)
+            env = llm ++ ZEnvironment(store)
+            // a checkpoint this graph never wrote, as after a restore from a backup
+            _ <- die(
+              store.commit(
+                Checkpoint(
+                  runId,
+                  NodeId("claim#0/review#0/extract"),
+                  Attempt.first,
+                  ClaimsExample.given_Schema_ClaimData.toDynamic(ClaimData("P-1", 8400, "hail")),
+                  None,
+                  None,
+                  Instant.now()
+                )
+              )
+            )
+            run = RunLease
+              .within(lease("pod-1"))(Interpreter.runOrSuspend(build(hooks(counts)), big, runId))
+              .provideEnvironment(env)
+              .either
+            refused <- run
+            snap1 <- counts.snapshot
+            adopted <- GraphBinding
+              .adoptOrphan(runId, graph, "restored from a backup")
+              .provideEnvironment(ZEnvironment(store))
+            after <- run
+            n <- checkpointsOf(store, runId)
+            spent <- die(store.costs(runId))
+            again <- GraphBinding
+              .adoptOrphan(runId, graph, "again")
+              .provideEnvironment(ZEnvironment(store))
+            history <- die(store.rebindHistory(runId))
+          yield (refused, snap1, adopted, after, n, total(spent), again, history)
+        }
+        (refused, snap1, adopted, after, n, spent, again, history) = out
+        snap <- counts.snapshot
+      yield assertTrue(
+        refused match
+          case Left(GraphError.StoreFailed(_, StoreError.BindingMissing(_))) => true
+          case _ => false,
+        snap1 == (0, 0, 0, 0, 0),
+        adopted == Adoption.Adopted,
+        after.exists(_.isLeft),
+        snap == (0, 1, 1, 1, 0),
+        n == 4,
+        spent == 0L,
+        again match
+          case Adoption.NotOrphaned(Some(_)) => true
+          case _ => false,
+        history.size == 1 && history.head.kind == RebindKind.Adopt &&
+          history.head.reason.contains("restored from a backup")
       )
     },
     test("P9 a request that is not in the fixture is refused, not sent") {
