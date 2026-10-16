@@ -12,6 +12,12 @@ A claim with no spec named is checked by nothing, and is marked so.
 - Timing results (stall, noise, saturation) are single-machine, small samples, and are labelled as such in
   `CLAUDE.md` and under `measurements/`.
 
+- The claim-to-spec mapping below is a judgement from the spec names and `CLAUDE.md`. Three entries were spot-checked
+  by breaking the claimed behaviour and running the mapped spec: the lease (release never called: `LeaseRunSpec`
+  fails 6 tests), the fingerprint (output schema left out of the text: `FingerprintSpec` fails 5) and the budget
+  (post-commit check removed: `BudgetSpec` fails 6). All three specs caught their mutation. The other entries
+  are unchecked in that way.
+
 ## Reading order
 
 1. **`CLAUDE.md`**, from the top to "Open decisions". Claims: the design (the graph is a value), the invariants, the
