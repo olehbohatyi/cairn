@@ -14,7 +14,11 @@ package cairn
  * nodes ran (their checkpoints are committed and the next holder replays them). `DecidedButFailed`:
  * the run failed after the decision, for any reason a run fails (a node, a budget, a store error, a
  * graph the run is not bound to, or `ApprovalDenied` after a denial). Retrying the same call
- * proceeds from the checkpoints in every one of these cases except a denial: `DecidedButFailed`
+ * proceeds from the checkpoints in every one of these cases except a denial. The decision is recorded
+ * before the run starts, so it stays recorded when the run is then refused or fails, including a
+ * refusal for a graph or version mismatch (`StoreFailed(VersionMismatch | GraphMismatch)`): the run
+ * did not start, but "nothing happened" is wrong, because the decision and its audit row exist, and a
+ * retry under the right version or after a `rebind` proceeds with it. Denial: `DecidedButFailed`
  * carrying `ApprovalDenied` is the normal, terminal outcome of a `Deny`, not an error to retry, and
  * a later `Grant` is `NotApplied`.
  */
