@@ -295,3 +295,31 @@ an orphan treated as fresh (P24 fails); `rebind` writing the old binding back (P
 
 Now exercised in addition: `GraphVersion`, `rebind` (including a stale one) and `adoptOrphan`. Still not exercised: a process
 kill, tiering, a model-judged `Verify`, and recovery from a denial by `delete`.
+
+---
+
+# Round 5: a killed process (predictions written before the code)
+
+Committed before `KillableRun` (a main class in the examples tests) or the test that launches it exist.
+This is the first scenario in which the holder dies for real: a second JVM runs the SMALL claim against Postgres and is
+killed with SIGKILL (`Process.destroyForcibly`) while `settle` is blocked, so its lease is never released.
+
+Setup. Lease 3000 ms, renewal every 1000 ms (`allowShortLease`), holder name "child". The child prints `READY` from inside
+`settle`, then blocks. The parent kills it on `READY`, and then retries `runOrSuspend` on the same `RunId` every 100 ms
+until it succeeds, timing from the kill. Counts are the parent's (llm, fraud, estimate, judge, settle).
+
+P25. At the kill: 4 checkpoints (extract, fraud, estimate, the judge verdict), `costs` 4650, no pending gate (SMALL is
+     not held), and the lease row still held by "child" with an expiry in the future.
+P26. The first `runOrSuspend` after the kill: `Left(RunBusy(runId, "child", expiresAt, mayHavePartlyRun = false))`.
+     Nothing ran: counts (0, 0, 0, 0, 0).
+P27. The retries keep failing with `RunBusy` until the lease expires, then succeed. The gap from the kill to the first
+     success, g, is at least 1800 ms and at most 3600 ms: the expiry is the child's last renewal plus 3000 ms, the last
+     renewal was within 1000 ms before the kill, and the poll adds up to 100 ms plus scheduling. The measured g is
+     reported.
+P28. The run that takes over gives `Right(decision)` and re-executes only the unfinished node: counts (0, 0, 0, 0, 1), i.e.
+     no model call (extract replays), no `fraud`, `estimate` or judge; 5 checkpoints; `costs` 4650.
+P29. Afterwards the lease is free (a probe claim is `Acquired`): the dead holder never released it, so the takeover
+     was by expiry only.
+
+Not covered: a killed pool-owning process leaves server-side connections that Postgres closes on its own timing;
+the test does not examine them.
