@@ -114,6 +114,36 @@ object ClaimsExample:
     ClaimRequest("claim-big", "Hail damaged the roof of policy P-1; the repair is 8400 euros.")
   val small = ClaimRequest("claim-small", "A fence panel of policy P-2 blew down; 1200 euros.")
 
+  /**
+   * The model reads this as a claim for nothing: the decision is approved with payout 0, which the
+   * judge rejects.
+   */
+  val zero = ClaimRequest("claim-zero", "Policy P-3: a claim for 0 euros was filed in error.")
+
+  /**
+   * The model's first reply to this is invalid; its second, after the loop's feedback, is valid.
+   */
+  val repair = ClaimRequest("claim-repair", "Policy P-4: a broken window; the repair is 700 euros.")
+
+  /** Every reply to this is invalid, so the loop gives up. */
+  val hopeless =
+    ClaimRequest("claim-hopeless", "Policy P-5: illegible form, no amount can be read.")
+
+  /**
+   * A repair loop: ask the model again, with the rejection fed back, until deterministic code
+   * accepts the answer (an amount above 0) or three attempts are used. Scenario 2 from CLAUDE.md in
+   * miniature.
+   */
+  val repairGraph: Node[LlmClient, LlmError, ClaimRequest, ClaimData] =
+    val attempt = Llm.haiku
+      .withMaxTokens(512)
+      .structured[(ClaimRequest, Option[Node.Loop.Feedback]), ClaimData]("attempt") {
+        case (r, feedback) =>
+          val rejected = feedback.fold("")(f => s" (the previous answer was rejected: ${f.reason})")
+          s"Extract the claim as JSON: ${r.text}$rejected"
+      }
+    Node.Loop(NodeId("repair"), attempt, (d: ClaimData) => ZIO.succeed(d.amount > 0), max = 3)
+
   /** Run `request` until it finishes or holds at the gate, then approve and finish it. */
   def run(fixture: Option[String] = None): ZIO[Any, Any, Unit] =
     (for

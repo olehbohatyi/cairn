@@ -149,3 +149,30 @@ P15. An interrupted run: BIG claim, the `estimate` branch hangs on a latch after
      `costs` 4650. Lease free afterwards.
      This is an interrupt plus a pool close, not a process kill; a killed JVM would leave the lease to expire, which is
      not exercised.
+
+## Round 2 verdicts
+
+Run 2026-10-17 against Postgres 16, `ClaimsAcceptanceSpec` (now 10 tests). All of P11 to P15 were met on the first run.
+They are exact counts and shapes, so each could have failed on a wrong number.
+
+- P11 met: `VerificationFailed(audit, ...)`; counts (1, 1, 1, 1, 0); 4 checkpoints; no pending gate and no gate row
+  (`gateState` is `None`); `costs` 4650; lease free.
+- P12 met: the rerun fails the same way, counts and checkpoints unchanged (the failed verdict replays).
+- P13 met: amount 700; 2 model calls; 4 checkpoints; `costs` 9300.
+- P14 met: `Exhausted(repair, 3)`; 3 calls; 6 checkpoints; `costs` 13950; the rerun made no new call.
+- P15 met: 2 checkpoints and counts (1, 1, 1, 0, 0) after the interrupt; after the restart `Left(Suspended)`, counts
+  (1, 1, 2, 1, 0), 4 checkpoints, 4650, lease free. `estimate` ran twice and committed once.
+
+Mutations (each caught): `Verify` ignores the verdict (P11-P12 fail); `Loop` accepts whatever the body returns (P13 and
+P14 fail); `Loop` gives up one attempt late (P14 fails); committed nodes re-executed (P15 fails, alone when run alone,
+and 6 of 10 overall).
+
+Found while building, none a library defect: a first version of the fixture generator matched prompts by substring and
+the `"0 euros"` of the ZERO claim also matched the REPAIR claim's `"700 euros"`; the repair claim then looped three
+times. The generator now matches on the policy ids. This is a fixture-authoring slip, caught by the fixture holding
+three repair prompts instead of two.
+
+Now exercised that round 1 listed as not: `Loop` (success and exhaustion), a failing `Verify`, and an interrupted run
+with a restart. Still not exercised: a process kill (a JVM that dies leaves its lease to expire; here the run is
+interrupted and the pools are closed, so the lease is released), `GraphVersion`, `rebind`, `adoptOrphan`, a failing
+fan-out branch, a `Deny` that stops the run, tiering, a model-judged `Verify`.

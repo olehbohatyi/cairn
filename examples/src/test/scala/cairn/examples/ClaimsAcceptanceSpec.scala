@@ -388,6 +388,168 @@ object ClaimsAcceptanceSpec extends ZIOSpecDefault:
         snap._1 == 0
       )
     },
+    test(
+      "P11 P12 ZERO: the judge rejects the decision, the gate never evaluates, and a rerun fails the same way"
+    ) {
+      val runId = RunId("claims-zero-1")
+      for
+        c <- ZIO.service[PostgreSQLContainer]
+        counts <- newCounts
+        out <- ZIO.scoped {
+          for
+            store <- openStore(c)
+            llm <- llmEnv(counts)
+            env = llm ++ ZEnvironment(store)
+            run = RunLease
+              .within(lease("pod-1"))(Interpreter.runOrSuspend(build(hooks(counts)), zero, runId))
+              .provideEnvironment(env)
+              .either
+            first <- run
+            n1 <- checkpointsOf(store, runId)
+            snap1 <- counts.snapshot
+            spent <- die(store.costs(runId))
+            pending <- die(store.pendingGates(runId))
+            gate <- die(
+              store.gateState(runId, NodeId("claim#0/review#1/approve"), Attempt.first)
+            )
+            free <- leaseFree(store, runId)
+            second <- run
+            n2 <- checkpointsOf(store, runId)
+            snap2 <- counts.snapshot
+          yield (first, n1, snap1, total(spent), pending.size, gate, free, second, n2, snap2)
+        }
+        (first, n1, snap1, spent, pending, gate, free, second, n2, snap2) = out
+      yield assertTrue(
+        // P11
+        first match
+          case Left(GraphError.VerificationFailed(id, _)) => id.value == "audit"
+          case _ => false,
+        snap1 == (1, 1, 1, 1, 0),
+        n1 == 4,
+        pending == 0,
+        gate.isEmpty,
+        spent == 4650L,
+        free,
+        // P12: the failed verdict replays as a failure; the judge is not called again
+        second match
+          case Left(GraphError.VerificationFailed(id, _)) => id.value == "audit"
+          case _ => false,
+        snap2 == (1, 1, 1, 1, 0),
+        n2 == 4
+      )
+    },
+    test(
+      "P13 REPAIR: a Loop asks again with the rejection fed back until code accepts the answer"
+    ) {
+      val runId = RunId("claims-repair-1")
+      for
+        c <- ZIO.service[PostgreSQLContainer]
+        counts <- newCounts
+        out <- ZIO.scoped {
+          for
+            store <- openStore(c)
+            llm <- llmEnv(counts)
+            env = llm ++ ZEnvironment(store)
+            r <- Interpreter.run(repairGraph, repair, runId).provideEnvironment(env).either
+            n <- checkpointsOf(store, runId)
+            spent <- die(store.costs(runId))
+          yield (r, n, total(spent))
+        }
+        (r, n, spent) = out
+        snap <- counts.snapshot
+      yield assertTrue(
+        r.exists(_.amount == 700),
+        snap._1 == 2,
+        n == 4,
+        spent == 9300L
+      )
+    },
+    test("P14 HOPELESS: the Loop gives up after three attempts, and a rerun makes no new call") {
+      val runId = RunId("claims-hopeless-1")
+      for
+        c <- ZIO.service[PostgreSQLContainer]
+        counts <- newCounts
+        out <- ZIO.scoped {
+          for
+            store <- openStore(c)
+            llm <- llmEnv(counts)
+            env = llm ++ ZEnvironment(store)
+            first <- Interpreter.run(repairGraph, hopeless, runId).provideEnvironment(env).either
+            n <- checkpointsOf(store, runId)
+            spent <- die(store.costs(runId))
+            second <- Interpreter.run(repairGraph, hopeless, runId).provideEnvironment(env).either
+          yield (first, n, total(spent), second)
+        }
+        (first, n, spent, second) = out
+        snap <- counts.snapshot
+      yield assertTrue(
+        first match
+          case Left(GraphError.Exhausted(id, 3)) => id.value == "repair"
+          case _ => false,
+        n == 6,
+        spent == 13950L,
+        second match
+          case Left(GraphError.Exhausted(id, 3)) => id.value == "repair"
+          case _ => false,
+        snap._1 == 3
+      )
+    },
+    test(
+      "P15 an interrupted run: the node that was in flight runs again, committed work does not"
+    ) {
+      val runId = RunId("claims-interrupted-1")
+      for
+        c <- ZIO.service[PostgreSQLContainer]
+        counts <- newCounts
+        estimateStarted <- Promise.make[Nothing, Unit]
+        // first process: `estimate` never returns; once fraud has committed the run is interrupted and
+        // the store's pools are closed
+        crashed <- ZIO.scoped {
+          for
+            store <- openStore(c)
+            llm <- llmEnv(counts)
+            env = llm ++ ZEnvironment(store)
+            hung = hooks(counts).copy(onEstimate =
+              counts.estimate.update(_ + 1) *> estimateStarted.succeed(()) *> ZIO.never
+            )
+            fiber <- RunLease
+              .within(lease("pod-1"))(Interpreter.runOrSuspend(build(hung), big, runId))
+              .provideEnvironment(env)
+              .fork
+            _ <- estimateStarted.await
+            _ <- die(store.list(runId)).repeatUntil(_.size == 2).timeout(30.seconds)
+            _ <- fiber.interrupt
+            n <- checkpointsOf(store, runId)
+          yield n
+        }
+        afterCrash <- counts.snapshot
+        // second process: new pools, same RunId, plain hooks
+        second <- ZIO.scoped {
+          for
+            store <- openStore(c)
+            llm <- llmEnv(counts)
+            env = llm ++ ZEnvironment(store)
+            r <- RunLease
+              .within(lease("pod-2"))(Interpreter.runOrSuspend(build(hooks(counts)), big, runId))
+              .provideEnvironment(env)
+              .either
+            n <- checkpointsOf(store, runId)
+            spent <- die(store.costs(runId))
+            free <- leaseFree(store, runId)
+          yield (r, n, total(spent), free)
+        }
+        (r, n, spent, free) = second
+        afterSecond <- counts.snapshot
+      yield assertTrue(
+        crashed == 2,
+        afterCrash == (1, 1, 1, 0, 0),
+        r.exists(_.isLeft),
+        afterSecond == (1, 1, 2, 1, 0),
+        n == 4,
+        spent == 4650L,
+        free
+      )
+    },
     test("P9 a request that is not in the fixture is refused, not sent") {
       for
         counts <- newCounts

@@ -64,6 +64,198 @@
             "input_tokens" : 4000,
             "output_tokens" : 130
           }
+        },
+        {
+          "request" : {
+            "model" : "claude-haiku-4-5",
+            "prompt" : "Extract the claim as JSON: Policy P-3: a claim for 0 euros was filed in error.",
+            "max_tokens" : 512,
+            "schema" : {
+              "type" : "object",
+              "properties" : {
+                "policyId" : {
+                  "type" : "string"
+                },
+                "amount" : {
+                  "type" : "integer"
+                },
+                "cause" : {
+                  "type" : "string"
+                }
+              },
+              "required" : [
+                "policyId",
+                "amount",
+                "cause"
+              ],
+              "additionalProperties" : false
+            }
+          },
+          "response" : {
+            "text" : "{\"policyId\":\"P-3\",\"amount\":0,\"cause\":\"error\"}",
+            "input_tokens" : 4000,
+            "output_tokens" : 130
+          }
+        },
+        {
+          "request" : {
+            "model" : "claude-haiku-4-5",
+            "prompt" : "Extract the claim as JSON: Policy P-4: a broken window; the repair is 700 euros.",
+            "max_tokens" : 512,
+            "schema" : {
+              "type" : "object",
+              "properties" : {
+                "policyId" : {
+                  "type" : "string"
+                },
+                "amount" : {
+                  "type" : "integer"
+                },
+                "cause" : {
+                  "type" : "string"
+                }
+              },
+              "required" : [
+                "policyId",
+                "amount",
+                "cause"
+              ],
+              "additionalProperties" : false
+            }
+          },
+          "response" : {
+            "text" : "{\"policyId\":\"P-4\",\"amount\":-5,\"cause\":\"window\"}",
+            "input_tokens" : 4000,
+            "output_tokens" : 130
+          }
+        },
+        {
+          "request" : {
+            "model" : "claude-haiku-4-5",
+            "prompt" : "Extract the claim as JSON: Policy P-4: a broken window; the repair is 700 euros. (the previous answer was rejected: attempt 0 rejected)",
+            "max_tokens" : 512,
+            "schema" : {
+              "type" : "object",
+              "properties" : {
+                "policyId" : {
+                  "type" : "string"
+                },
+                "amount" : {
+                  "type" : "integer"
+                },
+                "cause" : {
+                  "type" : "string"
+                }
+              },
+              "required" : [
+                "policyId",
+                "amount",
+                "cause"
+              ],
+              "additionalProperties" : false
+            }
+          },
+          "response" : {
+            "text" : "{\"policyId\":\"P-4\",\"amount\":700,\"cause\":\"window\"}",
+            "input_tokens" : 4000,
+            "output_tokens" : 130
+          }
+        },
+        {
+          "request" : {
+            "model" : "claude-haiku-4-5",
+            "prompt" : "Extract the claim as JSON: Policy P-5: illegible form, no amount can be read.",
+            "max_tokens" : 512,
+            "schema" : {
+              "type" : "object",
+              "properties" : {
+                "policyId" : {
+                  "type" : "string"
+                },
+                "amount" : {
+                  "type" : "integer"
+                },
+                "cause" : {
+                  "type" : "string"
+                }
+              },
+              "required" : [
+                "policyId",
+                "amount",
+                "cause"
+              ],
+              "additionalProperties" : false
+            }
+          },
+          "response" : {
+            "text" : "{\"policyId\":\"P-5\",\"amount\":-1,\"cause\":\"illegible\"}",
+            "input_tokens" : 4000,
+            "output_tokens" : 130
+          }
+        },
+        {
+          "request" : {
+            "model" : "claude-haiku-4-5",
+            "prompt" : "Extract the claim as JSON: Policy P-5: illegible form, no amount can be read. (the previous answer was rejected: attempt 0 rejected)",
+            "max_tokens" : 512,
+            "schema" : {
+              "type" : "object",
+              "properties" : {
+                "policyId" : {
+                  "type" : "string"
+                },
+                "amount" : {
+                  "type" : "integer"
+                },
+                "cause" : {
+                  "type" : "string"
+                }
+              },
+              "required" : [
+                "policyId",
+                "amount",
+                "cause"
+              ],
+              "additionalProperties" : false
+            }
+          },
+          "response" : {
+            "text" : "{\"policyId\":\"P-5\",\"amount\":-1,\"cause\":\"illegible\"}",
+            "input_tokens" : 4000,
+            "output_tokens" : 130
+          }
+        },
+        {
+          "request" : {
+            "model" : "claude-haiku-4-5",
+            "prompt" : "Extract the claim as JSON: Policy P-5: illegible form, no amount can be read. (the previous answer was rejected: attempt 1 rejected)",
+            "max_tokens" : 512,
+            "schema" : {
+              "type" : "object",
+              "properties" : {
+                "policyId" : {
+                  "type" : "string"
+                },
+                "amount" : {
+                  "type" : "integer"
+                },
+                "cause" : {
+                  "type" : "string"
+                }
+              },
+              "required" : [
+                "policyId",
+                "amount",
+                "cause"
+              ],
+              "additionalProperties" : false
+            }
+          },
+          "response" : {
+            "text" : "{\"policyId\":\"P-5\",\"amount\":-1,\"cause\":\"illegible\"}",
+            "input_tokens" : 4000,
+            "output_tokens" : 130
+          }
         }
       ]
     }
