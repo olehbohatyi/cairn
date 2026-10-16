@@ -105,6 +105,24 @@ object ClaimsAcceptanceSpec extends ZIOSpecDefault:
   private def die[A](effect: IO[StoreError, A]): UIO[A] =
     effect.mapError(e => new RuntimeException(e.toString)).orDie
 
+  /**
+   * The class path of this test JVM for a child process. Under sbt's forked runner
+   * `java.class.path` is only the worker's jars and the tests are loaded by a URLClassLoader, so
+   * its URLs (and its parents') are what a child needs.
+   */
+  private def childClasspath: String =
+    Iterator
+      .iterate(Option(getClass.getClassLoader))(_.flatMap(l => Option(l.getParent)))
+      .takeWhile(_.isDefined)
+      .flatten
+      .collect { case u: java.net.URLClassLoader => u.getURLs.toList }
+      .flatten
+      .map(u => java.nio.file.Paths.get(u.toURI).toString)
+      .++(java.lang.System.getProperty("java.class.path").split(java.io.File.pathSeparator))
+      .toList
+      .distinct
+      .mkString(java.io.File.pathSeparator)
+
   private def lease(holder: String): RunLease = RunLease.of(holder = holder).toOption.get
 
   private def total(costs: Chunk[Money]): Long = costs.map(_.micros).sum
@@ -923,6 +941,150 @@ object ClaimsAcceptanceSpec extends ZIOSpecDefault:
           history.head.reason.contains("restored from a backup")
       )
     },
+    test(
+      "P25-P29 a killed process: the dead holder's lease expires, the survivor does only the unfinished node"
+    ) {
+      val runId = RunId("claims-killed-1")
+      val leaseMillis = 3000L
+      for
+        c <- ZIO.service[PostgreSQLContainer]
+        counts <- newCounts
+        path <- fixture
+        cfg = config(c)
+        // the child JVM: same classpath as this test, killed with SIGKILL once it says READY
+        process <- ZIO.attemptBlocking {
+          val javaBin = java.nio.file.Paths
+            .get(java.lang.System.getProperty("java.home"), "bin", "java")
+            .toString
+          new ProcessBuilder(
+            javaBin,
+            "-cp",
+            childClasspath,
+            "cairn.examples.KillableRun",
+            cfg.jdbcUrl,
+            cfg.user,
+            cfg.password,
+            runId.value,
+            path,
+            leaseMillis.toString
+          ).redirectErrorStream(true).start()
+        }
+        // the child's output is drained by a daemon thread into a queue, so waiting for READY can time out
+        lines = new java.util.concurrent.LinkedBlockingQueue[Option[String]]()
+        _ <- ZIO.succeed {
+          val t = new Thread(() =>
+            val reader =
+              new java.io.BufferedReader(new java.io.InputStreamReader(process.getInputStream))
+            Iterator
+              .continually(Option(reader.readLine()))
+              .takeWhile(_.isDefined)
+              .foreach(l => lines.put(l))
+            lines.put(None)
+          )
+          t.setDaemon(true)
+          t.start()
+        }
+        _ <- ZIO
+          .attemptBlocking {
+            val deadline = java.lang.System.nanoTime() + 90_000_000_000L
+            @scala.annotation.tailrec
+            def awaitReady(seen: List[String]): Either[String, Unit] =
+              val left = deadline - java.lang.System.nanoTime()
+              if left <= 0 then
+                Left(s"no READY in 90 s; the child printed:\n${seen.reverse.mkString("\n")}")
+              else
+                Option(lines.poll(left, java.util.concurrent.TimeUnit.NANOSECONDS)) match
+                  case None => awaitReady(seen)
+                  case Some(None) =>
+                    Left(
+                      s"the child exited before READY; its output:\n${seen.reverse.mkString("\n")}"
+                    )
+                  case Some(Some("READY")) => Right(())
+                  case Some(Some(other)) => awaitReady(other :: seen)
+            awaitReady(Nil)
+          }
+          .flatMap {
+            case Right(()) => ZIO.unit
+            case Left(why) => ZIO.fail(new RuntimeException(why))
+          }
+          .onError(_ => ZIO.succeed(process.destroyForcibly()).unit)
+        out <- ZIO.scoped {
+          for
+            store <- openStore(c)
+            llm <- llmEnv(counts)
+            env = llm ++ ZEnvironment(store)
+            // P25: observed just before the kill
+            n0 <- checkpointsOf(store, runId)
+            spent0 <- die(store.costs(runId))
+            pending0 <- die(store.pendingGates(runId))
+            killed <- Clock.nanoTime
+            _ <- ZIO.attemptBlocking {
+              process.destroyForcibly()
+              process.waitFor()
+            }
+            exitedAt <- Clock.nanoTime
+            attempt = RunLease
+              .within(lease("survivor"))(
+                Interpreter.runOrSuspend(build(hooks(counts)), small, runId)
+              )
+              .provideEnvironment(env)
+              .either
+            first <- attempt
+            snapAfterFirst <- counts.snapshot
+            // P27: retry every 100 ms until it succeeds, timing from the kill
+            second <- attempt
+              .repeat(
+                Schedule.spaced(100.millis) && Schedule
+                  .recurWhile[Either[GraphError[LlmError], Either[Suspended, ClaimDecision]]](
+                    _.left.exists(_.isInstanceOf[GraphError.RunBusy[?]])
+                  )
+              )
+              .map(_._2)
+              .timeoutFail(new RuntimeException("the lease never expired"))(60.seconds)
+            tookOver <- Clock.nanoTime
+            n1 <- checkpointsOf(store, runId)
+            spent1 <- die(store.costs(runId))
+            free <- leaseFree(store, runId)
+          yield (
+            n0,
+            total(spent0),
+            pending0.size,
+            first,
+            snapAfterFirst,
+            second,
+            (tookOver - killed) / 1000000L,
+            (exitedAt - killed) / 1000000L,
+            n1,
+            total(spent1),
+            free
+          )
+        }
+        (n0, spent0, pending0, first, snapFirst, second, gapMs, exitMs, n1, spent1, free) = out
+        snap <- counts.snapshot
+        _ <- Console.printLine(
+          s"KILL gap-to-takeover-ms=$gapMs exit-ms=$exitMs lease-ms=$leaseMillis"
+        )
+      yield assertTrue(
+        // P25
+        n0 == 4,
+        spent0 == 4650L,
+        pending0 == 0,
+        // P26
+        first match
+          case Left(GraphError.RunBusy(_, "child", _, false)) => true
+          case _ => false,
+        snapFirst == (0, 0, 0, 0, 0),
+        // P27
+        gapMs >= 1800L && gapMs <= 3600L,
+        // P28
+        second.exists(_.isRight),
+        snap == (0, 0, 0, 0, 1),
+        n1 == 5,
+        spent1 == 4650L,
+        // P29
+        free
+      )
+    },
     test("P9 a request that is not in the fixture is refused, not sent") {
       for
         counts <- newCounts
@@ -937,4 +1099,5 @@ object ClaimsAcceptanceSpec extends ZIOSpecDefault:
         snap._1 == 1
       )
     }
-  ).provideLayerShared(container) @@ TestAspect.sequential @@ TestAspect.timeout(10.minutes)
+  ).provideLayerShared(container) @@ TestAspect.sequential @@ TestAspect.withLiveClock @@
+    TestAspect.timeout(10.minutes)

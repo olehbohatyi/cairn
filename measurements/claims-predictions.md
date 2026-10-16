@@ -323,3 +323,33 @@ P29. Afterwards the lease is free (a probe claim is `Acquired`): the dead holder
 
 Not covered: a killed pool-owning process leaves server-side connections that Postgres closes on its own timing;
 the test does not examine them.
+
+## Round 5 verdicts
+
+Run 2026-10-17 against Postgres 16 (testcontainers), the child JVM launched with the test's own class path, killed with
+`Process.destroyForcibly` (SIGKILL) on its `READY` line. P25 to P29 were met on the first run that reached them.
+
+- P25 met: 4 checkpoints, `costs` 4650, no pending gate at the kill (observed just before it, with the child blocked
+  in `settle`).
+- P26 met: the first attempt after the kill is `Left(RunBusy(_, "child", _, false))`, counts (0, 0, 0, 0, 0).
+- P27 met on 10 of 10 runs: the gap from the kill to the first successful takeover was 2381, 2648, 2704, 2795, 2808,
+  2874, 2924, 2988, 3037 and 3071 ms for a 3000 ms lease renewed every 1000 ms. The predicted window was 1800 to 3600.
+  The spread (about 700 ms) is the phase of the child's last renewal; the lower end observed, 2381, is above the
+  theoretical 2000. The child's exit took 18 to 49 ms.
+- P28 met: `Right(decision)`, counts (0, 0, 0, 0, 1), 5 checkpoints, `costs` 4650: no model call, only the unfinished node.
+- P29 met: the lease is free afterwards, though the dead holder never released it.
+
+Mutations (each caught): committed nodes re-executed (replay ignored), and an expired lease never taken over (the claim's
+`expires_at <= clock_timestamp()` made impossible).
+
+Found while building, not a library defect but a harness one, and it affects earlier rounds: the acceptance spec ran on
+zio-test's default `TestClock`, which never advances by itself. The kill test hung for ten minutes on its first run
+because the retry's sleeps never elapsed. That also means that in P1 to P24 every lease's heartbeat and fence fiber
+was frozen: leases were claimed and released through Postgres (whose clock is real), but never renewed, and the 3 s
+floor and the fence were never exercised there. The spec now runs under `TestAspect.withLiveClock`; all 19 `examples`
+tests pass on it, so no earlier verdict changed, but P5's contention, the Deny and the others now also run with a live
+heartbeat. Earlier rounds' statements that the lease was "taken, contended, released" were true of the claim and release,
+not of renewal.
+
+Still not exercised: tiering, a model-judged `Verify`, recovery from a denial by `delete`, and a kill while the child
+holds a gate-pending run (here the child is killed inside `settle`).

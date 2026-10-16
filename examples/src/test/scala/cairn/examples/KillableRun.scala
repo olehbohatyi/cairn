@@ -1,0 +1,49 @@
+package cairn.examples
+
+import cairn.*
+import cairn.examples.ClaimsExample.*
+import cairn.store.postgres.*
+import cairn.testkit.RecordingLlmClient
+import zio.*
+
+/**
+ * Run by `ClaimsAcceptanceSpec` in a second JVM: the SMALL claim against Postgres, leased for a
+ * short time, with `settle` printing `READY` and then blocking forever. The parent kills this
+ * process with SIGKILL on `READY`, so its lease is never released. Arguments: jdbc url, user,
+ * password, run id, fixture path, lease in milliseconds.
+ */
+object KillableRun extends ZIOAppDefault:
+
+  def run =
+    for
+      args <- getArgs
+      url = args(0)
+      user = args(1)
+      password = args(2)
+      runId = RunId(args(3))
+      fixture = args(4)
+      leaseMillis = args(5).toLong
+      lease <- ZIO
+        .fromEither(
+          RunLease.of(
+            lease = leaseMillis.millis,
+            holder = "child",
+            renewEvery = Some((leaseMillis / 3).millis),
+            allowShortLease = true
+          )
+        )
+        .mapError(new RuntimeException(_))
+      hooks = Hooks.none.copy(beforeSettle = Console.printLine("READY").orDie *> ZIO.never)
+      _ <- ZIO.scoped {
+        for
+          store <- PostgresStore
+            .layer(PostgresConfig(url, user, password, maxPoolSize = 4))
+            .build
+            .map(_.get[CheckpointStore])
+          llm <- RecordingLlmClient.replay(fixture).build
+          _ <- RunLease
+            .within(lease)(Interpreter.runOrSuspend(build(hooks), small, runId))
+            .provideEnvironment(llm ++ ZEnvironment(store))
+        yield ()
+      }
+    yield ()
