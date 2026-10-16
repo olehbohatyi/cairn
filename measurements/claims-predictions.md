@@ -176,3 +176,26 @@ Now exercised that round 1 listed as not: `Loop` (success and exhaustion), a fai
 with a restart. Still not exercised: a process kill (a JVM that dies leaves its lease to expire; here the run is
 interrupted and the pools are closed, so the lease is released), `GraphVersion`, `rebind`, `adoptOrphan`, a failing
 fan-out branch, a `Deny` that stops the run, tiering, a model-judged `Verify`.
+
+---
+
+# Round 3: a failing fan-out branch and a Deny (predictions written before the code)
+
+Committed before the example's `Hooks.onFraud` can fail, and before the acceptance spec gains these tests.
+Counts (llm, fraud, estimate, judge, settle). `fraud`'s counter counts executions that started.
+
+P16. BIG claim, `fraud` fails on its first execution with `LlmError.Rejected("fraud service down")`:
+     `runOrSuspend` fails `NodeFailed(fraud, Rejected("fraud service down"))`. `extract` committed (it is in the store),
+     `fraud` did not, the judge and `settle` never ran (judge 0, settle 0), no gate row. The failed `fraud` execution is
+     recorded as one attempt record (`listAttempts` has one entry for it). `estimate` is a sibling that fail-fast
+     `foreachPar` interrupts: it may or may not have committed first, so the checkpoint count is 1 or 2 and is not
+     asserted exactly. Lease free.
+P17. The same `RunId` run again with `fraud` healthy: `Left(Suspended)` at the gate. `extract` is not called again
+     (llm 1); `fraud` ran twice in total (a failed execution and a good one); the judge ran once; `estimate` ran once
+     or twice in total (twice only if it was interrupted the first time). Checkpoints 4. `costs` 4650 (a failed
+     `fraud` spends nothing).
+P18. BIG suspended, then `resume` with `Deny` by "bob" and a reason: `Resumed.DecidedButFailed(ApprovalDenied(gate, "bob",
+     reason))`. `settle` never ran (settle 0). One gate-decision audit row, recorded as denied by "bob". The gate's
+     stored state is `Denied`.
+P19. After that denial: `resume` with `Grant` by "alice" is `Resumed.NotApplied(AlreadyDecided(<state with status Denied>))`,
+     nothing runs, settle stays 0, and the audit still has exactly one row. A denial is terminal.
