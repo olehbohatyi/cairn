@@ -524,8 +524,13 @@ with cold caches; later runs restore the disk cache, and their printed totals ar
 tests, not every suite), so a green later run means results were reused for unchanged inputs, not that every test
 re-ran. `SaturationSpec` passed on both JDKs on the hosted runner, but its timings were worse than on the laptop:
 the yielding node was interrupted at 1355 ms (JDK 21) and 1557 ms (JDK 17) against a fence due near 800 ms and an
-expiry near 1200 ms, i.e. after the lease had expired, and on JDK 17 the non-yielding node ended before it saw its
-interrupt (`interrupted = None`). The suite does not assert these timings, so nothing failed. The Docker `all` job has
+expiry near 1200 ms: about 550 to 750 ms after the fence on the hosted runner, against 107 to 568 ms on the laptop
+(100 runs), and after the lease had expired. On JDK 17 the non-yielding node ended before it saw its interrupt
+(`interrupted = None`), so that run exercised nothing about interruption and is not evidence for it. The suite does not
+assert these timings, so nothing failed. Whether the 5 s default margin covers a hosted runner is a judgement, not a
+measurement: these delays are well under a second, which suggests it does, and nothing was run at the default.
+The first run on a clean cache is the authoritative one; later runs reuse sbt 2's disk cache and say less. The disk
+cache was left on deliberately (the runs are 2 to 4 minutes, so disabling it is a cost-benefit call that was not made). The Docker `all` job has
 never run.
 `SaturationSpec` stays in `testFast` (decided: its current assertions held in 25 of 25 runs at margin 400 ms and the
 healthy-run test in 19 of 19 results; it is ignored loudly below two cores). On a hosted CI runner with fewer cores a red

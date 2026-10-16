@@ -186,6 +186,9 @@ object SaturationSpec extends ZIOSpecDefault:
           )
       }
     },
+    // On a hosted runner this test has passed with `interrupted = None`: the node ended before it saw its
+    // interrupt, so that run exercised nothing about interruption. A green result here shows the run stops
+    // as `Unconfirmed` and the next node never runs, not that a non-yielding node can be interrupted.
     test(
       "renewals hang, the node never yields: it runs on past the takeover (the limit, not a guarantee)"
     ) {
