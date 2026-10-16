@@ -586,6 +586,9 @@ object ClaimsAcceptanceSpec extends ZIOSpecDefault:
         }
         (first, n1, snap1, attempts, gate, free, second, n2, spent) = out
         snap2 <- counts.snapshot
+        _ <- Console.printLine(
+          s"FANOUT checkpoints-after-failure=$n1 estimate-started-first=${snap1._3} estimate-total=${snap2._3}"
+        )
       yield assertTrue(
         // P16
         first match
@@ -600,7 +603,9 @@ object ClaimsAcceptanceSpec extends ZIOSpecDefault:
         // P17
         second.exists(_.isLeft),
         snap2._1 == 1 && snap2._2 == 2 && snap2._4 == 1 && snap2._5 == 0,
-        snap2._3 == 1 || snap2._3 == 2,
+        // the exact relation behind the range: `estimate` ran once in the first run (or not at all if the
+        // failure landed first) and ran again only if it had not committed
+        snap2._3 == snap1._3 + (if n1 == 2 then 0 else 1),
         n2 == 4,
         spent == 4650L
       )

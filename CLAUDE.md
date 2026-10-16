@@ -1495,7 +1495,9 @@ Recorded at the code that would change, not just here.
     caller retries the same call. Everything after a recorded decision is a value:
     `Ran` (finished, or held at the next gate), `DecidedButBusy` (another holder has
     the run), `DecidedButFailed(error)` (the run failed for any reason a run fails,
-    `ApprovalDenied` after a denial included); a refused decision is `NotApplied`.
+    `ApprovalDenied` after a denial included); a refused decision is `NotApplied`. `DecidedButFailed(ApprovalDenied)` is
+    the normal terminal outcome of a `Deny` and is not retried (`ClaimsAcceptanceSpec` P18-P19: a later `Grant` is
+    `NotApplied`).
     The two decided-but-not-done cases are never answered with the opposite
     decision, because a failure reads like a refusal. Retrying the same call
     proceeds from the checkpoints in every case. `runOrSuspend` callers see no

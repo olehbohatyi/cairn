@@ -127,7 +127,8 @@ at the next gate). `NotApplied` means the decision was refused and nothing ran (
 already made, a missing gate, an unbound run). `DecidedButBusy` and `DecidedButFailed` mean the
 decision **is recorded** but the run did not complete: another process holds the run, or the run
 failed. Never answer either with the opposite decision; repeat the same call, which continues from
-the checkpoints. The error channel is only for a failed decide step, where the decision may or may not
+the checkpoints. The one exception is a denial: `DecidedButFailed` carrying `ApprovalDenied` is the normal, terminal
+outcome of a `Deny`, not an error to retry. The error channel is only for a failed decide step, where the decision may or may not
 have been recorded; repeat the call then too.
 
 A graph with a `Gate` takes a lease on its run while it executes, renewed by a heartbeat, so a second

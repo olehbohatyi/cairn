@@ -69,7 +69,8 @@ A claim with no spec named is checked by nothing, and is marked so.
 - **`CLAUDE.md`'s numbers.** Test counts, race rates and timings are quoted from runs; nothing re-checks them.
 - **`.github/workflows/ci.yml`.** Ran green on its first three pushes (the job logs are the evidence, nothing in the
   repository re-checks it); its `all` (Docker) job has never run. The first run on a clean cache is the
-  authoritative one: later runs reuse sbt 2's disk cache and print partial totals, so they say less.
+  authoritative one: later runs reuse sbt 2's disk cache and print partial totals, so they say less. The `all` job's log
+  proves the suites ran and passed, not their totals: under `;test` sbt prints only the last suite's summary per module.
 - **The `notes/` files** (`currency-field.md`, `release-checklist.md`, `release-workflow.md`, this guide). Their
   facts (the count of `Effect` construction sites, what Central's pages say, what the build sets) were true when
   written and nothing re-checks them.

@@ -213,9 +213,13 @@ Run 2026-10-17 against Postgres 16, `ClaimsAcceptanceSpec` (now 12 tests). P16 t
   audit row, a denial by "bob"; settle 0.
 - P19 met: `NotApplied(AlreadyDecided(state with status Denied))`; the audit still has one row; settle stays 0.
 
-Not asserted exactly, on purpose: how many checkpoints and executions the interrupted sibling produced in P16 and P17.
-That is a race in fail-fast `foreachPar`, and the tests accept either outcome; a reader should not take the ranges for
-a guarantee about which one happens.
+P16 and P17 first asserted ranges (1 or 2 checkpoints; 1 or 2 `estimate` executions). That was too loose, so the test now
+asserts the exact relation behind them: after the failure there are 2 checkpoints if `estimate` committed first and 1 if it
+was interrupted first, and `estimate`'s total executions equal the ones in the first run plus 1 only if it had not
+committed. A defect would show as 0 checkpoints (`extract` missing), 3 or more (`fraud` or the judge committed), or an
+`estimate` total that breaks the relation (a committed node re-run, or a missing one not run). Measured over 15 runs:
+all 15 had 2 checkpoints, `estimate` started once and the total stayed 1, i.e. `estimate` committed before the failure
+reached it every time. The interrupted-first end was never seen, which says nothing about its probability.
 
 Mutations (each caught, alone): a failed effect's attempt record not written (P16-P17 fails); a `Denied` gate passing the
 output on (P18-P19 fails).

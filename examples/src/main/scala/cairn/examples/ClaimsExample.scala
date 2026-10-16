@@ -44,8 +44,8 @@ object ClaimsExample:
   given Schema[ClaimDecision] = DeriveSchema.gen[ClaimDecision]
 
   /**
-   * TEST SEAM, not part of the pattern: the specs hook into the nodes to count executions. The
-   * example itself runs `graph`, which passes `Hooks.none`.
+   * TEST SEAM, not part of the pattern: the specs hook into the nodes to count executions and to
+   * make `fraud` fail. The example itself runs `graph`, which passes `Hooks.none`.
    */
   final case class Hooks(
       onFraud: IO[LlmError, Unit],

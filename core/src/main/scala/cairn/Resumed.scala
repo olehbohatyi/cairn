@@ -14,7 +14,9 @@ package cairn
  * nodes ran (their checkpoints are committed and the next holder replays them). `DecidedButFailed`:
  * the run failed after the decision, for any reason a run fails (a node, a budget, a store error, a
  * graph the run is not bound to, or `ApprovalDenied` after a denial). Retrying the same call
- * proceeds from the checkpoints in every one of these cases.
+ * proceeds from the checkpoints in every one of these cases except a denial: `DecidedButFailed`
+ * carrying `ApprovalDenied` is the normal, terminal outcome of a `Deny`, not an error to retry, and
+ * a later `Grant` is `NotApplied`.
  */
 enum Resumed[+E, +O]:
   case Ran(result: Either[Suspended, O])
