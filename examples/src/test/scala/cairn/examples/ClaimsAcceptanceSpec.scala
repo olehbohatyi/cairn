@@ -586,9 +586,6 @@ object ClaimsAcceptanceSpec extends ZIOSpecDefault:
         }
         (first, n1, snap1, attempts, gate, free, second, n2, spent) = out
         snap2 <- counts.snapshot
-        _ <- Console.printLine(
-          s"FANOUT checkpoints-after-failure=$n1 estimate-started-first=${snap1._3} estimate-total=${snap2._3}"
-        )
       yield assertTrue(
         // P16
         first match
