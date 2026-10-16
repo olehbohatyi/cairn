@@ -121,3 +121,31 @@ the call and a crossing after the commit), the run lease (taken, contended, rele
 denial first); a crash in the middle of a graph (the restart is at the gate, between two runs, not a kill during
 one); `GraphVersion`, `rebind` and `adoptOrphan`; a failing fan-out branch; tiering; a model-judged `Verify`.
 The pool restart is in `ClaimsAcceptanceSpec`, not in the example file, which uses the in-memory store.
+
+---
+
+# Round 2: a failing Verify, a Loop, an interrupted run (predictions written before the code)
+
+Committed before the example gains `zero`, `hopeless` and `repair`, or the acceptance spec gains these tests.
+Same setup as above: Postgres, replay fixture, counts in the order (llm, fraud, estimate, judge, settle).
+The fixture gains new responses; its existing entries do not change.
+
+P11. ZERO claim (the model extracts amount 0, so the decision is approved with payout 0, which the code judge
+     rejects): `runOrSuspend` fails `VerificationFailed(audit, "judge rejected the output")`. Counts (1, 1, 1, 1, 0).
+     Checkpoints 4 (extract, fraud, estimate, the judge's verdict). No gate row at all (`pendingGates` empty, the
+     gate's `gateState` is `None`): the gate never evaluated. `costs` 4650. Lease free.
+P12. The same `RunId` run again: it fails the same way, and the judge is not called again: counts stay (1, 1, 1, 1, 0),
+     checkpoints stay 4. A failed verdict replays as a failure.
+P13. REPAIR claim: a `Loop` (max 3) over a model node whose first reply is invalid (amount -5) and whose second is
+     valid (amount 700), with a code `accept` (amount > 0): the result is the valid `ClaimData(.., 700, ..)`.
+     Llm calls 2. Checkpoints 4 (body attempt 0, accept verdict attempt 0, body attempt 1, accept verdict attempt 1).
+     `costs` sum 9300 (two calls of 4650).
+P14. HOPELESS claim (every reply invalid): `Exhausted(repair, 3)`. Llm calls 3. Checkpoints 6 (three bodies, three
+     verdicts). `costs` 13950. A rerun of the same `RunId` is `Exhausted(repair, 3)` again with no new model call.
+P15. An interrupted run: BIG claim, the `estimate` branch hangs on a latch after `fraud` has committed; the run fiber is
+     interrupted and the store's scope (both pools) is closed. Checkpoints 2 (extract, fraud). Counts (1, 1, 1, 0, 0).
+     A new store over the same database, same `RunId`, plain hooks: `Left(Suspended)` at the gate. Counts (1, 1, 2, 1, 0):
+     `estimate` ran twice and committed once (the known window, shown), extract and fraud not again. Checkpoints 4.
+     `costs` 4650. Lease free afterwards.
+     This is an interrupt plus a pool close, not a process kill; a killed JVM would leave the lease to expire, which is
+     not exercised.
