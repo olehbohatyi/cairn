@@ -155,8 +155,9 @@ Nothing was measured at the defaults (30 s lease, 5 s margin); treat the rule, n
 
 - **A crash after a side effect, before its checkpoint.** The node runs again. Pass the idempotency key every node
   receives, derived from `(runId, nodeId, attempt)`, to the provider (Stripe, SES, an upsert).
-- **One currency per run.** A budget ceiling and a run's spend must be in the same currency. A mismatch is found at run
-  time, after the first priced node has committed its spend, and fails the run with `BudgetCurrencyMismatch`.
+- **One currency per run.** A budget ceiling and a run's spend must be in the same currency. A mismatch with a model
+  node is refused before the call (`LlmError.BudgetCurrencyMismatch`); for any other node that spends, it is found at
+  run time after that node has committed its spend, and fails the run with `BudgetCurrencyMismatch`.
 - **`FanOut` can overshoot a budget.** Branches spend concurrently and each is checked after its own commit, so a run
   can pass the ceiling by up to one node per branch in flight.
 - **Leases.** A run with a gate holds a lease, renewed by a heartbeat on two threads of its own. A lease under 3 s is

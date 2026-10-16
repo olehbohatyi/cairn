@@ -150,11 +150,16 @@ object HeadroomSpec extends ZIOSpecDefault:
         )
       }
     },
-    test("a ceiling in another currency skips the bound; the budget's own check reports it") {
+    test("a ceiling in another currency refuses the call before it is made") {
       runUnder(Some(Budget.eur(1)), "currency", node("a", 100)).map { (result, calls) =>
         assertTrue(
-          result.left.exists(_.isInstanceOf[GraphError.BudgetCurrencyMismatch[?]]),
-          calls == 1
+          result == Left(
+            GraphError.NodeFailed(
+              NodeId("a"),
+              LlmError.BudgetCurrencyMismatch(CurrencyMismatch("USD", "EUR"))
+            )
+          ),
+          calls == 0
         )
       }
     }

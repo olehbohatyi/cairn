@@ -254,11 +254,16 @@ timing only.
   real output, so it refuses calls that would have fit: 4096 on Opus is a worst
   case of 307,200 micro-dollars against a typical reply costing far less. Lower
   `maxTokens` to buy headroom. It is fail-closed by design, not a bug.
-- **A currency mismatch skips the pre-call bound.** The worst case is priced in
-  the model's currency (`"USD"`); against a ceiling in another currency the
-  bound is not applied and the budget's own post-commit check reports
-  `BudgetCurrencyMismatch`, unchanged. Tested (`HeadroomSpec`), including that
-  the call is still made.
+- **A ceiling in another currency refuses the model call.** The worst case is
+  priced in the model's currency (`"USD"`); against a ceiling in another currency
+  `Llm.node` fails before calling the provider with `LlmError.BudgetCurrencyMismatch`
+  (the seventh `LlmError` case, added after `WouldExceedBudget`), reaching the caller as
+  `NodeFailed(id, BudgetCurrencyMismatch(..))`: nothing sent, nothing billed. Before this the
+  bound was skipped, the call went out, and `GraphError.BudgetCurrencyMismatch` was reported
+  only after its spend was committed. It is a second spelling of the condition: the budget
+  check still reports it as a `GraphError` for everything that does not go through `Llm.node`
+  (a custom node, an `accept` or `judge` that spends another way), and those still pay for one
+  node first. Tested (`HeadroomSpec`: refused, zero calls; the old skip put back fails it).
 - **`FanOut` overshoots.** Branches spend concurrently and each is checked
   after its own commit, so the overshoot is up to one node per branch in flight.
   For two 30-cent branches under a 50-cent ceiling both run and the run fails

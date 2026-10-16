@@ -69,6 +69,20 @@ enum LlmError:
    */
   case WouldExceedBudget(worst: Money, headroom: Money)
 
+  /**
+   * cairn declined to call the provider: a budget is in force but its ceiling is in another
+   * currency than the one this model prices in, so the worst case cannot be compared with what is
+   * left. Nothing was sent and nothing was billed. `mismatch.a` is the model's currency and
+   * `mismatch.b` the ceiling's. Added after `WouldExceedBudget`; before it, the call went out and
+   * the mismatch was only reported after its spend had been committed (as
+   * `GraphError.BudgetCurrencyMismatch`). It reaches the caller as
+   * `NodeFailed(id, BudgetCurrencyMismatch(..))`, a second spelling of the condition the budget
+   * check reports as a `GraphError`: this one is raised inside a node and cannot be the other. Only
+   * `Llm.node` raises it; a custom node or an `accept` or `judge` that spends without going through
+   * `Llm.node` is still caught only after its spend is committed.
+   */
+  case BudgetCurrencyMismatch(mismatch: CurrencyMismatch)
+
 /** What cairn needs from a provider: one method. */
 trait LlmClient:
   def complete(request: LlmRequest): IO[LlmError, LlmResponse]
@@ -111,16 +125,20 @@ final case class Llm(model: Model, maxTokens: Int = 4096, system: Option[String]
    * Refuses before any call when the worst-case output cost cannot fit what is left under the run's
    * budget (`Budget.headroom`, published by `Budget.spending`); a no-op with no budget. Equal is
    * allowed: a spend landing exactly on the ceiling is not over it. Input tokens are not bounded
-   * (no tokenizer), so this is an output-side bound only. A currency mismatch skips the bound
-   * rather than failing here: the budget's own post-commit check reports it as
-   * `BudgetCurrencyMismatch`, and that behaviour is not changed from this side.
+   * (no tokenizer), so this is an output-side bound only. A ceiling in another currency than the
+   * model's refuses the call (`LlmError.BudgetCurrencyMismatch`): the worst case cannot be
+   * compared, and before this the call went out and its spend was committed before the budget's own
+   * check reported the mismatch.
    */
   private def withinHeadroom: IO[LlmError, Unit] =
     val worst = model.cost(TokenCount(0, maxTokens))
     Budget.headroom.get.flatMap {
-      case Some(room) if worst.compare(room).exists(_ > 0) =>
-        ZIO.fail(LlmError.WouldExceedBudget(worst, room))
-      case _ => ZIO.unit
+      case Some(room) =>
+        worst.compare(room) match
+          case Left(mismatch) => ZIO.fail(LlmError.BudgetCurrencyMismatch(mismatch))
+          case Right(order) if order > 0 => ZIO.fail(LlmError.WouldExceedBudget(worst, room))
+          case Right(_) => ZIO.unit
+      case None => ZIO.unit
     }
 
   private def node[I, A](

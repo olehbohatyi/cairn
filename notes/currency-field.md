@@ -1,4 +1,4 @@
-# Design note: a currency on `Node.Effect` (needs sign-off; not implemented)
+# Design note: a currency on `Node.Effect` (the field needs sign-off and is not implemented; alternative 2 below is implemented)
 
 ## What is wrong today
 
@@ -66,6 +66,11 @@ Costs side by side. The field: an existing case changes, `Fingerprint.Version` 2
 `FormatChanged` until rebound), literal pins in the fingerprint specs change, and the error stays
 `BudgetCurrencyMismatch`. The pre-call refusal: a new `LlmError` case, the condition has two names, and custom
 nodes stay unchecked until the field exists.
+
+## Status
+
+Alternative 2 is implemented (`LlmError.BudgetCurrencyMismatch`, refused in `Llm.node`'s pre-call bound; `HeadroomSpec`
+holds it, and putting the skip back fails the test). The field is still not built.
 
 ## Recommendation
 
