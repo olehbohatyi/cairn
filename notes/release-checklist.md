@@ -29,8 +29,8 @@ Facts are from the repository as of this note; items marked "to verify" were not
    the account password. Still to verify: that the plugin publishes from sbt 2 as the build uses it, which only a
    real tag push shows. Namespace: per Central's documentation a portal account created through GitHub gets a
    verified `io.github.<username>` automatically; whether yours was is only visible on the portal. The release
-   path is in `notes/release-workflow.md`. `ci.yml` exists (never run on
-   GitHub); there is no release workflow.
+   path is in `notes/release-workflow.md`. `ci.yml` ran green on its first three
+   pushes (JDK 17 and 21); there is no release workflow.
 6a. **Pre-release first (decided, awaiting your sign-off).** Central releases cannot be deleted, and two things are
    unproven until a real publish: `sbt-ci-release` 1.11.2 on sbt 2, and namespace verification. Publish `v0.1.0-RC1`
    first and make `v0.1.0` the second tag. The example's pin and `ClaimsExampleSpec`'s expected version follow

@@ -67,7 +67,8 @@ A claim with no spec named is checked by nothing, and is marked so.
 - **README "Known limits"** and the rest of the README prose. Only the "What exists today" snippet is tied
   (`ReadmeApiSpec`). Everything else can drift from the code unnoticed.
 - **`CLAUDE.md`'s numbers.** Test counts, race rates and timings are quoted from runs; nothing re-checks them.
-- **`.github/workflows/ci.yml`.** Never run.
+- **`.github/workflows/ci.yml`.** Ran green on its first three pushes (the job logs are the evidence, nothing in the
+  repository re-checks it); its `all` (Docker) job has never run.
 - **The `notes/` files** (`currency-field.md`, `release-checklist.md`, `release-workflow.md`, this guide). Their
   facts (the count of `Effect` construction sites, what Central's pages say, what the build sets) were true when
   written and nothing re-checks them.
@@ -84,8 +85,8 @@ A claim with no spec named is checked by nothing, and is marked so.
   published (`publish / skip`). Decide whether to keep the module.
 - **The release path.** Parked. `notes/release-checklist.md` and `notes/release-workflow.md` list what a first
   publish needs; no release workflow, secrets, GPG key or Central token exist, and nothing is on Maven Central.
-- **CI.** `ci.yml` is written and has never run on GitHub; its first run is its test (JDK 17 is
-  unverified until then; the sbt 2 runner version is unconfirmed).
+- **CI.** `ci.yml` ran green on JDK 17 and 21 on its first three pushes (see `CLAUDE.md`). The manual `all` (Docker)
+  job has never run.
 - **`SaturationSpec` is in `testFast`.** It is a real-clock test sized from the core count; on a hosted runner with
   fewer cores a red result may be the test and not a defect.
 - **Unexplained or unresolved, from `CLAUDE.md`:** the SSL-probe flake seen in early Postgres runs; the 9 to 14 ms

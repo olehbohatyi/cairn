@@ -1,5 +1,6 @@
-# Untested: written without being able to run GitHub Actions. The first push is the test, and it
-# should be a reviewed file. No secrets are used or needed here.
+# First ran green on 2026-10-16 (runs 38908479212, 38910144405, 38912867047): sbt 2.0.9 (runner 2.0.10),
+# JDK 17.0.20 and 21.0.12 both passed, the caches saved. The `all` job below has never run.
+# No secrets are used or needed here.
 name: ci
 
 on:
@@ -27,7 +28,7 @@ jobs:
   fast:
     name: lint and testFast on JDK ${{ matrix.java }}
     runs-on: ubuntu-latest
-    # a clean-clone testFast took a few minutes locally including compilation; 20 leaves a wide margin
+    # the first run took 2m35s (JDK 17) and 3m10s (JDK 21) with cold caches; 20 leaves a wide margin
     # and stops a hang (this project has had a 48 minute one) long before it costs much
     timeout-minutes: 20
     strategy:
@@ -42,8 +43,8 @@ jobs:
           distribution: temurin
           java-version: ${{ matrix.java }}
           cache: sbt
-      # installs the sbt runner script; the sbt version the build uses (2.0.9) comes from
-      # project/build.properties when the runner starts, which only a run can confirm
+      # installs the sbt runner script; the build's own sbt version (2.0.9) comes from
+      # project/build.properties, confirmed by "welcome to sbt 2.0.9" in the first run's log
       - uses: sbt/setup-sbt@ecad189dd245444b9ae0a0cd5922fd938b88906f # v1.5.12
       # lint on one JDK only, deliberately: formatting and scalafix do not depend on the JDK
       - name: lint

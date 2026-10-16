@@ -517,6 +517,16 @@ sbt docs/mdoc     build and typecheck documentation
 `publishLocal` at `0.1.0-SNAPSHOT`; the build's own version is dynver) and `ClaimsAcceptanceSpec`, which
 runs it on Postgres and needs Docker. Its predictions and verdicts are in `measurements/claims-predictions.md`.
 On a case-insensitive file system do not give an `@main` the name of an object in the same file.
+CI ran for the first time on 2026-10-16 (three pushes, all green; read with `gh run view`): the log says "welcome to sbt
+2.0.9" (the runner is 2.0.10, which reads `project/build.properties`), `fast` passed on JDK 17.0.20 and 21.0.12, and the
+caches saved (setup-java, the sbt runner and sbt 2's disk cache). The first run took about 2m35s on 17 and 3m10s on 21
+with cold caches; later runs restore the disk cache, and their printed totals are partial (for example 37, 18 and 3
+tests, not every suite), so a green later run means results were reused for unchanged inputs, not that every test
+re-ran. `SaturationSpec` passed on both JDKs on the hosted runner, but its timings were worse than on the laptop:
+the yielding node was interrupted at 1355 ms (JDK 21) and 1557 ms (JDK 17) against a fence due near 800 ms and an
+expiry near 1200 ms, i.e. after the lease had expired, and on JDK 17 the non-yielding node ended before it saw its
+interrupt (`interrupted = None`). The suite does not assert these timings, so nothing failed. The Docker `all` job has
+never run.
 `SaturationSpec` stays in `testFast` (decided: its current assertions held in 25 of 25 runs at margin 400 ms and the
 healthy-run test in 19 of 19 results; it is ignored loudly below two cores). On a hosted CI runner with fewer cores a red
 result from it may be the test and not a defect: read the first runs before calling one real. If it is ever tagged out
