@@ -58,6 +58,13 @@ A claim with no spec named is checked by nothing, and is marked so.
   (`ReadmeApiSpec`). Everything else can drift from the code unnoticed.
 - **`CLAUDE.md`'s numbers.** Test counts, race rates and timings are quoted from runs; nothing re-checks them.
 - **`.github/workflows/ci.yml`.** Never run.
+- **The `notes/` files** (`currency-field.md`, `release-checklist.md`, `release-workflow.md`, this guide). Their
+  facts (the count of `Effect` construction sites, what Central's pages say, what the build sets) were true when
+  written and nothing re-checks them.
+- **`measurements/`.** The harnesses are not on an sbt source path and do not run in any suite; the results files are
+  raw output from single runs, and the mutation scripts mostly no longer match the source text.
+- **The mutation lists in `CLAUDE.md`** ("broken N ways, each caught"). They record runs that were made; no spec
+  re-runs them, and most of the scripts that made them were not kept.
 
 ## Open items
 
