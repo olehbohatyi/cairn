@@ -1,4 +1,5 @@
-# Untested: written without being able to run GitHub Actions. The first push is the test.
+# Untested: written without being able to run GitHub Actions. The first push is the test, and it
+# should be a reviewed file. No secrets are used or needed here.
 name: ci
 
 on:
@@ -12,32 +13,50 @@ on:
         type: boolean
         default: false
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   fast:
+    name: lint and testFast on JDK ${{ matrix.java }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        java: [17, 21]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      # actions are pinned by commit SHA; the comment is the tag the SHA was resolved from
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
         with:
           distribution: temurin
-          java-version: 21
+          java-version: ${{ matrix.java }}
           cache: sbt
-      - uses: sbt/setup-sbt@v1
+      # installs the sbt runner script; the sbt version the build uses (2.0.9) comes from
+      # project/build.properties when the runner starts, which only a run can confirm
+      - uses: sbt/setup-sbt@ecad189dd245444b9ae0a0cd5922fd938b88906f # v1.5.12
       - name: lint
+        if: matrix.java == 21
         run: sbt lint
       - name: testFast (offline, no Docker)
         run: sbt testFast
 
   all:
+    # only when started by hand with the input set; never on a push, pull request or tag
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.all }}
+    name: testAll (Docker) on JDK 21
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
         with:
           distribution: temurin
           java-version: 21
           cache: sbt
-      - uses: sbt/setup-sbt@v1
-      - name: testAll (Docker)
+      - uses: sbt/setup-sbt@ecad189dd245444b9ae0a0cd5922fd938b88906f # v1.5.12
+      - name: testAll
         run: sbt testAll

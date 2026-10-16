@@ -27,7 +27,9 @@ Facts are from the repository as of this note; items marked "to verify" were not
    later and sbt-ci-release 1.11.0 or later (the build has 1.11.2). CI secrets: `PGP_SECRET`, `PGP_PASSPHRASE`,
    `SONATYPE_USERNAME` and `SONATYPE_PASSWORD`, the last two being the parts of a Central Portal user token and not
    the account password. Still to verify: that the plugin publishes from sbt 2 as the build uses it, which only a
-   real tag push shows, and the namespace verification of `io.github.olehbohatyi` on the portal. There is no CI
+   real tag push shows. Namespace: per Central's documentation a portal account created through GitHub gets a
+   verified `io.github.<username>` automatically; whether yours was is only visible on the portal. The release
+   path is in `notes/release-workflow.md`. There is no CI
    configuration (`.github/workflows`) in the repository at all yet.
 6a. **Pre-release first (decided, awaiting your sign-off).** Central releases cannot be deleted, and two things are
    unproven until a real publish: `sbt-ci-release` 1.11.2 on sbt 2, and namespace verification. Publish `v0.1.0-RC1`
