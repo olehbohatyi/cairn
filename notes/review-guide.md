@@ -1,0 +1,77 @@
+# Review guide
+
+For a first read of the whole project. Each entry: what the file claims, and which spec checks the claim.
+A claim with no spec named is checked by nothing, and is marked so.
+
+## How to read the evidence
+
+- `CLAUDE.md` is the record of every decision and every open limit. Where it says "verified", the sentence names
+  the spec and often the mutations that were tried against it.
+- A spec that is not a mutation-tested spec says less than it seems to. The mutation lists in `CLAUDE.md`
+  ("broken N ways, each caught") are the evidence that a test can fail; read them with the specs.
+- Timing results (stall, noise, saturation) are single-machine, small samples, and are labelled as such in
+  `CLAUDE.md` and under `measurements/`.
+
+## Reading order
+
+1. **`CLAUDE.md`**, from the top to "Open decisions". Claims: the design (the graph is a value), the invariants, the
+   checkpoint contract, the budget and lease mechanisms. Checked by: the specs named in each paragraph. The
+   "Open decisions" section is long on purpose; read the bullets headed FIXED, BUILT or COVERED for what each
+   claims, and the ones headed OPEN or unresolved for what is not done.
+2. **`core/src/main/scala/cairn/Interpreter.scala`.** Claims: checkpoints at `Effect` boundaries only; a committed
+   node replays and is not billed again; `Loop` advances the attempt, never a crash; `Verify` fails closed; a `Gate`
+   holds without a fiber; a budget is enforced at the commit sites; a gate-bearing run takes a lease; `resume`
+   reports every failure after a recorded decision as a value. Checked by: `InterpreterSpec`, `ReplaySpec`,
+   `LoopSpec`, `VerifySpec`, `VerifyTimeoutSpec`, `GateSpec`, `HeldPropagationSpec`, `BudgetSpec`, `CostSpec`,
+   `Week4Spec`, `ResumeSpec`, `OverlapSpec`, `LeaseRunSpec`.
+3. **`Path.scala`** (with `Fingerprint.scala`). Claims: a store key is an injective encoding of a position, so no two
+   nodes and no node and verdict share a key; the interpreter and `Path.walk` agree; the fingerprint text pins a
+   graph's structure. Checked by: `PathEncodingSpec` (every segment list of length 1 to 3 over twelve atoms, pairwise
+   distinct), `PositionDriftSpec`, `SeqPathSpec`, `NestedPathSpec`, `KeyCollisionSpec`, `FingerprintSpec`,
+   `FingerprintSchemaSpec`, `SchemaStrictnessSpec`, `GraphBindingSpec`, `GraphVersionSpec`.
+4. **The `CheckpointStore` trait (`Checkpoint.scala`) and `InMemoryStore`.** Claims: write-once commits, the gate and
+   lease operations, run binding, and atomicity of each. Checked by: the contract specs, which run the same
+   tests against both stores (`InMemoryContractSpec` here, `PostgresContractSpec` against real Postgres), plus
+   `InMemoryLeaseSpec`, `LeaseLostSpec`, `NoneStoreGateSpec`, `NoneStoreBindingSpec`.
+5. **`store-postgres/.../PostgresStore.scala`.** Claims: the schema stamp rejects a database from another build; the
+   per-run advisory locks make bind, rebind, adopt, delete, evaluate and decide atomic; two pools with a socket
+   timeout on the lease pool; `renewRun` in autocommit. Checked by: `PostgresContractSpec`,
+   `PostgresSchemaStampSpec`, `MigrationDecisionSpec`, `PostgresRunBindingSpec`, `PostgresCrashRecoverySpec`,
+   `PostgresLeasePoolSpec`, `PostgresUnreachableSpec`. The race rates are in `CLAUDE.md` and `measurements/`;
+   the in-suite race tests are tripwires, not proofs.
+6. **`RunLeasing.scala` and `RunLease.scala`.** Claims: claim, heartbeat and release in one uninterruptible acquire;
+   a monotonic fence; the claim is bounded; the heartbeat runs on its own threads; a lease under 3 s is refused.
+   Checked by: `LeaseRunSpec` (TestClock), `RunLeaseSpec`, `SaturationSpec` (real clock; its timing limits are
+   described under "The heartbeat executor" in `CLAUDE.md`), `PostgresLeasePoolSpec`.
+7. **`llm` and `testkit`.** Claims: structured output parses or fails; the transport maps provider statuses; a replayed
+   call reports spend from tokens. Checked by: `StructuredNodeSpec`, `JsonSchemaSpec`, `HeadroomSpec`,
+   `AnthropicTransportSpec` (against a fake client only; fixtures are hand-written, never captured from the
+   provider), `RecordingLlmClientSpec`.
+8. **The claims example and its predictions.** `examples/src/main/scala/cairn/examples/ClaimsExample.scala`,
+   `measurements/claims-predictions.md`. Claims: the mechanisms work together on Postgres with a replayed model.
+   Checked by: `ClaimsAcceptanceSpec` (needs Docker), `ClaimsExampleSpec`. Read "What could have been wrong" in the
+   predictions file for what it does not show (no provider fidelity, no `Loop`, no crash mid-graph).
+
+## Not tied to any test
+
+- **README "Known limits"** and the rest of the README prose. Only the "What exists today" snippet is tied
+  (`ReadmeApiSpec`). Everything else can drift from the code unnoticed.
+- **`CLAUDE.md`'s numbers.** Test counts, race rates and timings are quoted from runs; nothing re-checks them.
+- **`.github/workflows/ci.yml`.** Never run.
+
+## Open items
+
+- **The `Node.Effect` currency field.** `notes/currency-field.md`: recommends refusing in the pre-call bound now and
+  leaving the field. Needs your decision.
+- **`cairn-store-dbos`.** No implementation (one scaffold spec). Marked "planned, not built" in the README and not
+  published (`publish / skip`). Decide whether to keep the module.
+- **The release path.** Parked. `notes/release-checklist.md` and `notes/release-workflow.md` list what a first
+  publish needs; no release workflow, secrets, GPG key or Central token exist, and nothing is on Maven Central.
+- **CI.** `ci.yml` is written and unpushed; the repository is private. Its first run is its test (JDK 17 is
+  unverified until then; the sbt 2 runner version is unconfirmed).
+- **`SaturationSpec` is in `testFast`.** It is a real-clock test sized from the core count; on a hosted runner with
+  fewer cores a red result may be the test and not a defect.
+- **Unexplained or unresolved, from `CLAUDE.md`:** the SSL-probe flake seen in early Postgres runs; the 9 to 14 ms
+  gap between two stall-measurement runs; the idle cost of the heartbeat executor (not resolved at the sample
+  size); a lease at the 30 s default was never run; `core` only was tested on Scala 3.3.8.
+- **Anything you find that `CLAUDE.md` says is closed and is not** is the most valuable thing a review can produce.

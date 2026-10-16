@@ -512,6 +512,10 @@ sbt docs/mdoc     build and typecheck documentation
 `publishLocal` at `0.1.0-SNAPSHOT`; the build's own version is dynver) and `ClaimsAcceptanceSpec`, which
 runs it on Postgres and needs Docker. Its predictions and verdicts are in `measurements/claims-predictions.md`.
 On a case-insensitive file system do not give an `@main` the name of an object in the same file.
+`SaturationSpec` stays in `testFast` (decided: its current assertions held in 25 of 25 runs at margin 400 ms and the
+healthy-run test in 19 of 19 results; it is ignored loudly below two cores). On a hosted CI runner with fewer cores a red
+result from it may be the test and not a defect: read the first runs before calling one real. If it is ever tagged out
+of `testFast`, `testFast` no longer covers the saturation limit and this paragraph must say so.
 The example shows that the mechanisms work together, not provider fidelity: its spend follows from token counts
 the fixture's author chose. What it exercises and what it does not is listed in the predictions file. The repository
 has no CI configuration yet and no `LICENSE` file; `testAll` (`;test` over every module) includes the Docker spec,
