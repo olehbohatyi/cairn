@@ -199,3 +199,28 @@ P18. BIG suspended, then `resume` with `Deny` by "bob" and a reason: `Resumed.De
      stored state is `Denied`.
 P19. After that denial: `resume` with `Grant` by "alice" is `Resumed.NotApplied(AlreadyDecided(<state with status Denied>))`,
      nothing runs, settle stays 0, and the audit still has exactly one row. A denial is terminal.
+
+## Round 3 verdicts
+
+Run 2026-10-17 against Postgres 16, `ClaimsAcceptanceSpec` (now 12 tests). P16 to P19 were met on the first run.
+
+- P16 met: `NodeFailed(fraud, Rejected("fraud service down"))`; the checkpoint count was 1 or 2 as predicted (the test
+  asserts the range, since the interrupted sibling `estimate` may or may not have committed); counts (1, 1, _, 0, 0);
+  exactly one attempt record, for `fraud`; no gate row; lease free.
+- P17 met: `Left(Suspended)`; llm 1, fraud 2, judge 1, settle 0, estimate 1 or 2 (asserted as a range); 4 checkpoints;
+  `costs` 4650.
+- P18 met: `DecidedButFailed(ApprovalDenied(_, "bob", Some("fraud suspected")))`; the gate's stored state is `Denied`; one
+  audit row, a denial by "bob"; settle 0.
+- P19 met: `NotApplied(AlreadyDecided(state with status Denied))`; the audit still has one row; settle stays 0.
+
+Not asserted exactly, on purpose: how many checkpoints and executions the interrupted sibling produced in P16 and P17.
+That is a race in fail-fast `foreachPar`, and the tests accept either outcome; a reader should not take the ranges for
+a guarantee about which one happens.
+
+Mutations (each caught, alone): a failed effect's attempt record not written (P16-P17 fails); a `Denied` gate passing the
+output on (P18-P19 fails).
+
+Now exercised in addition to rounds 1 and 2: a failing fan-out branch with a rerun, and a `Deny` that stops the run and
+is terminal. Still not exercised: a process kill, `GraphVersion`, `rebind`, `adoptOrphan`, tiering, a model-judged
+`Verify`, and recovery from a denial by `delete` (the fixture holds one response per request, so a deleted run cannot
+extract again).

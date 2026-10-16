@@ -550,6 +550,122 @@ object ClaimsAcceptanceSpec extends ZIOSpecDefault:
         free
       )
     },
+    test(
+      "P16 P17 a failing fan-out branch: the failure is typed, the rerun does only what is missing"
+    ) {
+      val runId = RunId("claims-fraud-down-1")
+      for
+        c <- ZIO.service[PostgreSQLContainer]
+        counts <- newCounts
+        out <- ZIO.scoped {
+          for
+            store <- openStore(c)
+            llm <- llmEnv(counts)
+            env = llm ++ ZEnvironment(store)
+            down = hooks(counts).copy(onFraud =
+              counts.fraud.update(_ + 1) *> ZIO.fail(LlmError.Rejected("fraud service down"))
+            )
+            first <- RunLease
+              .within(lease("pod-1"))(Interpreter.runOrSuspend(build(down), big, runId))
+              .provideEnvironment(env)
+              .either
+            n1 <- checkpointsOf(store, runId)
+            snap1 <- counts.snapshot
+            attempts <- die(store.listAttempts(runId))
+            gate <- die(store.gateState(runId, NodeId("claim#0/review#1/approve"), Attempt.first))
+            free <- leaseFree(store, runId)
+            second <- RunLease
+              .within(lease("pod-1"))(
+                Interpreter.runOrSuspend(build(hooks(counts)), big, runId)
+              )
+              .provideEnvironment(env)
+              .either
+            n2 <- checkpointsOf(store, runId)
+            spent <- die(store.costs(runId))
+          yield (first, n1, snap1, attempts, gate, free, second, n2, total(spent))
+        }
+        (first, n1, snap1, attempts, gate, free, second, n2, spent) = out
+        snap2 <- counts.snapshot
+      yield assertTrue(
+        // P16
+        first match
+          case Left(GraphError.NodeFailed(id, LlmError.Rejected("fraud service down"))) =>
+            id.value.contains("fraud")
+          case _ => false,
+        n1 == 1 || n1 == 2,
+        snap1._1 == 1 && snap1._2 == 1 && snap1._4 == 0 && snap1._5 == 0,
+        attempts.size == 1 && attempts.head.nodeId.value.contains("fraud"),
+        gate.isEmpty,
+        free,
+        // P17
+        second.exists(_.isLeft),
+        snap2._1 == 1 && snap2._2 == 2 && snap2._4 == 1 && snap2._5 == 0,
+        snap2._3 == 1 || snap2._3 == 2,
+        n2 == 4,
+        spent == 4650L
+      )
+    },
+    test("P18 P19 a Deny stops the run and is terminal: a later Grant changes nothing") {
+      val runId = RunId("claims-denied-1")
+      for
+        c <- ZIO.service[PostgreSQLContainer]
+        counts <- newCounts
+        out <- ZIO.scoped {
+          for
+            store <- openStore(c)
+            llm <- llmEnv(counts)
+            env = llm ++ ZEnvironment(store)
+            _ <- RunLease
+              .within(lease("pod-1"))(Interpreter.runOrSuspend(build(hooks(counts)), big, runId))
+              .provideEnvironment(env)
+            gate <- GateDecisions.pending(runId).provideEnvironment(ZEnvironment(store)).flatMap {
+              case PendingResult.Listed(live, _) => ZIO.succeed(live.head)
+              case PendingResult.RunNotBound => ZIO.dieMessage("run not bound")
+            }
+            denied <- RunLease
+              .within(lease("pod-1"))(
+                Interpreter.resume(
+                  build(hooks(counts)),
+                  big,
+                  runId,
+                  gate,
+                  Decision.Deny,
+                  "bob",
+                  Some("fraud suspected")
+                )
+              )
+              .provideEnvironment(env)
+            state <- die(store.gateState(runId, gate.key, gate.attempt))
+            audit1 <- die(store.gateDecisions(runId))
+            granted <- RunLease
+              .within(lease("pod-1"))(
+                Interpreter
+                  .resume(build(hooks(counts)), big, runId, gate, Decision.Grant, "alice", None)
+              )
+              .provideEnvironment(env)
+            audit2 <- die(store.gateDecisions(runId))
+          yield (denied, state, audit1, granted, audit2)
+        }
+        (denied, state, audit1, granted, audit2) = out
+        snap <- counts.snapshot
+      yield assertTrue(
+        // P18
+        denied match
+          case Resumed.DecidedButFailed(
+                GraphError.ApprovalDenied(_, "bob", Some("fraud suspected"))
+              ) =>
+            true
+          case _ => false,
+        state.exists(_.status == GateStatus.Denied),
+        audit1.size == 1 && audit1.head.decision == Decision.Deny && audit1.head.decidedBy == "bob",
+        // P19
+        granted match
+          case Resumed.NotApplied(DecideResult.AlreadyDecided(s)) => s.status == GateStatus.Denied
+          case _ => false,
+        audit2.size == 1,
+        snap._5 == 0
+      )
+    },
     test("P9 a request that is not in the fixture is refused, not sent") {
       for
         counts <- newCounts

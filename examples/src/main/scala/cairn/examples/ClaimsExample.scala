@@ -48,7 +48,7 @@ object ClaimsExample:
    * example itself runs `graph`, which passes `Hooks.none`.
    */
   final case class Hooks(
-      onFraud: UIO[Unit],
+      onFraud: IO[LlmError, Unit],
       onEstimate: UIO[Unit],
       onJudge: UIO[Unit],
       beforeSettle: UIO[Unit]
