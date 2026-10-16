@@ -84,7 +84,7 @@ A claim with no spec named is checked by nothing, and is marked so.
   published (`publish / skip`). Decide whether to keep the module.
 - **The release path.** Parked. `notes/release-checklist.md` and `notes/release-workflow.md` list what a first
   publish needs; no release workflow, secrets, GPG key or Central token exist, and nothing is on Maven Central.
-- **CI.** `ci.yml` is written and unpushed; the repository is private. Its first run is its test (JDK 17 is
+- **CI.** `ci.yml` is written and has never run on GitHub; its first run is its test (JDK 17 is
   unverified until then; the sbt 2 runner version is unconfirmed).
 - **`SaturationSpec` is in `testFast`.** It is a real-clock test sized from the core count; on a hosted runner with
   fewer cores a red result may be the test and not a defect.
