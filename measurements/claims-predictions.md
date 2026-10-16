@@ -43,7 +43,7 @@ P10. `sbt publishLocal`, then `scala-cli run examples/.../ClaimsExample.scala` e
 ## Verdicts
 
 Run against Postgres 16 (testcontainers), 2026-10-15, `ClaimsAcceptanceSpec` (6 tests) and `ClaimsExampleSpec` (2).
-Every prediction was met on the first run; no defect was found. What each verdict rests on, and what changed
+Every prediction was met on the first run, except that P4's first spec under-checked it (see P4); no defect was found. What each verdict rests on, and what changed
 from the plan while building:
 
 - P1 met: `Left(Suspended)` at the gate `claim#0/review#1/approve`; counts (llm, fraud, estimate, judge, settle) =

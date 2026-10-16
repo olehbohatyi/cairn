@@ -19,6 +19,12 @@ import zio.schema.{DeriveSchema, Schema}
  * the payout in parallel, have deterministic code audit the decision, hold anything above 5000 for
  * a human, then settle. The model answers from a recorded fixture, so this runs offline.
  *
+ * Two things to know before copying this file. The `resourceDir` line points into this repository,
+ * at the recorded model answers; supply your own fixture (record one with
+ * `RecordingLlmClient.record`) or a real `LlmClient`. And `cairn-testkit` is a main dependency here
+ * only because the example replays a fixture through `RecordingLlmClient`; an application with a
+ * live client does not need it.
+ *
  * Run it from any directory: publish the modules (`sbt publishLocal` at `0.1.0-SNAPSHOT`), then
  * `scala-cli run path/to/ClaimsExample.scala`. The recorded model answers are read from the
  * `fixtures` resource directory named in the header. `ClaimsAcceptanceSpec` runs the same graph

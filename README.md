@@ -151,6 +151,19 @@ unyielding CPU overlapped a takeover by about 800 ms; a node yielding every 50 m
 568 ms after the heartbeat's deadline in 100 runs, and in one of them after the lease had expired.
 Nothing was measured at the defaults (30 s lease, 5 s margin); treat the rule, not the numbers, as the advice.
 
+## Known limits
+
+- **A crash after a side effect, before its checkpoint.** The node runs again. Pass the idempotency key every node
+  receives, derived from `(runId, nodeId, attempt)`, to the provider (Stripe, SES, an upsert).
+- **One currency per run.** A budget ceiling and a run's spend must be in the same currency. A mismatch is found at run
+  time, after the first priced node has committed its spend, and fails the run with `BudgetCurrencyMismatch`.
+- **`FanOut` can overshoot a budget.** Branches spend concurrently and each is checked after its own commit, so a run
+  can pass the ceiling by up to one node per branch in flight.
+- **Changing a graph under a live `RunId`.** A run is bound to its graph. Renaming, adding or removing a node, or
+  changing an output type, is refused until an operator rebinds the run. A rebind keeps committed checkpoints but
+  does not move keys, so wrapping an existing node moves its key and it runs, and bills, again. A change inside a
+  node (a prompt, a model, a `maxTokens`) is invisible to the check unless you supply a `GraphVersion` and bump it.
+
 ## When not to use cairn
 
 A single LLM call — summarize this, classify that. Use an HTTP client.

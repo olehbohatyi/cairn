@@ -16,7 +16,8 @@ out at run time, late:
 ## Proposal
 
 1. A field `currency: Option[String] = None` on `Node.Effect`, additive with a default (as `Verify.timeout` was), so
-   the 97 constructor sites in the repository that build an `Effect` positionally by name and schema keep compiling.
+   the 97 lines in the repository that construct an `Effect` (a grep for `Node.Effect(` and `Node.Effect[...](`, tests and
+   examples included; one is in `llm`, none other in main code) keep compiling.
    `None` means "spends nothing, or does not say".
 2. `Llm.node` sets it: `Some(model currency)`. That needs a `currency` on `Model` (today the string `"USD"` lives
    inside `Model.cost`), one new field with the same value for the four existing models.
@@ -42,8 +43,7 @@ check needs this field; it never promised the closures.
   interpreter that pattern-matches `Effect` sees a new field). In `core/src/main` only `Interpreter` matches it.
 - `Fingerprint.Version` 2: every stored run bound with version 1 reads as `FormatChanged` and needs a `rebind` before
   it can run or be decided (documented under "Deploy consequence"). The Postgres schema stamp does not change, since
-  the text is stored in one column. Nothing is deployed, so this is the cheapest time; it gets more expensive with
-  every suspended run that exists.
+  the text is stored in one column. Nothing is deployed, so there are no stored runs to strand today.
 - Literal pins to change: the literal examples in `FingerprintSpec`, `PositionDriftSpec` if it
   reads the text, and the stall and gate specs that build fingerprints by hand.
 - A new currency in a custom node is a string the library does not validate (`"usd"` against `"USD"`); decide whether
@@ -53,13 +53,12 @@ check needs this field; it never promised the closures.
 
 1. Do nothing: run-time detection only, with one node's spend wasted on a misconfigured budget. Costs nothing and
    is documented already.
-2. Refuse in the pre-call bound on a mismatch instead of skipping. No `Effect` field, no fingerprint bump.
-   Cost: the refusal happens inside `Llm.node`, so it must be an `LlmError`, not a `GraphError`, and
-   `BudgetCurrencyMismatch` cannot be raised from there. That means a new `LlmError` case (a public enum change,
-   smaller than the field plus the bump, and next to `WouldExceedBudget`, the case it resembles), and it reaches
-   the caller as `NodeFailed(id, <that case>)`, not as `BudgetCurrencyMismatch`: two spellings of one condition.
-   What it leaves open: a judge or `accept` that calls a model, a non-LLM node that reports spend, and the first
-   check for custom nodes.
+2. Refuse in the pre-call bound on a mismatch instead of skipping. No `Effect` field, no fingerprint bump. The costs,
+   stated plainly: a new `LlmError` case (the refusal happens inside `Llm.node`, so it cannot be a `GraphError`),
+   its message in `describe`-style text, new cases in `HeadroomSpec` and a mutation for each, README and
+   `CLAUDE.md` wording, and a second spelling of one condition for callers: `NodeFailed(id, <the new case>)` from
+   the first model call, `BudgetCurrencyMismatch` from everything else. It leaves open a judge or `accept` that
+   calls a model, a non-LLM node that reports spend, and the first check for custom nodes.
 3. A currency on `Budget.within`'s configuration only, with `Llm.node` checking its own model against it: the same
    effect and the same cost as 2.
 
@@ -70,7 +69,7 @@ nodes stay unchecked until the field exists.
 
 ## Recommendation
 
-Take alternative 2 now: it removes the wasted spend for the library's own LLM nodes, which is the observed problem,
-at a fraction of the cost. Defer the field until someone writes a custom costed node, or until static validation
-before a run matters; the bump gets more expensive with every suspended run that exists, so decide it before
-0.1.0 if it is going to be taken at all. Decision and sign-off are yours.
+Take alternative 2 now: it removes the wasted spend for the library's own LLM nodes, which is the observed problem.
+Leave the field until someone writes a custom costed node. Taking the field later costs a `Fingerprint.Version` bump
+and a `rebind` for any suspended run that exists then; with no users yet that is a small price, so waiting is
+affordable. Decision and sign-off are yours.
