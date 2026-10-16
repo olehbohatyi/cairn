@@ -14,18 +14,22 @@ A claim with no spec named is checked by nothing, and is marked so.
 
 - The claim-to-spec mapping below is a judgement from the spec names and `CLAUDE.md`. Three entries were spot-checked
   by breaking the claimed behaviour and running the mapped spec: the lease (release never called: `LeaseRunSpec`
-  fails 6 tests), the fingerprint (output schema left out of the text: `FingerprintSpec` fails 5) and the budget
-  (post-commit check removed: `BudgetSpec` fails 6). All three specs caught their mutation. The other entries
-  are unchecked in that way.
+  fails 6 tests), the fingerprint (output schema left out of the text: `FingerprintSpec` fails 5), the budget
+  (post-commit check removed: `BudgetSpec` fails 6) and `Verify` failing closed (verdict ignored: `VerifySpec` fails
+  1, "an explicit false fails with VerificationFailed, not a silent pass"). All four specs caught their mutation.
+  The other claims, in the long `Interpreter` entry especially, are unchecked in that way.
 
 ## Reading order
 
+0. **The README's "What exists today" snippet** (about 30 lines). The one piece of prose tied to a test
+   (`ReadmeApiSpec`), and the API in use before any detail: `runOrSuspend`, `GateDecisions.pending`, `resume`.
 1. **`CLAUDE.md`**, from the top to "Open decisions". Claims: the design (the graph is a value), the invariants, the
    checkpoint contract, the budget and lease mechanisms. Checked by: the specs named in each paragraph. The
    "Open decisions" section is long on purpose; read the bullets headed FIXED, BUILT or COVERED for what each
    claims, and the ones headed OPEN or unresolved for what is not done.
 2. **`core/src/main/scala/cairn/Interpreter.scala`.** Claims: checkpoints at `Effect` boundaries only; a committed
-   node replays and is not billed again; `Loop` advances the attempt, never a crash; `Verify` fails closed; a `Gate`
+   node replays and is not billed again; `Loop` advances the attempt only on a rejection, never on a crash (`LoopSpec` covers the attempts, `ReplaySpec`
+   the loop replayed after a crash); `Verify` fails closed; a `Gate`
    holds without a fiber; a budget is enforced at the commit sites; a gate-bearing run takes a lease; `resume`
    reports every failure after a recorded decision as a value. Checked by: `InterpreterSpec`, `ReplaySpec`,
    `LoopSpec`, `VerifySpec`, `VerifyTimeoutSpec`, `GateSpec`, `HeldPropagationSpec`, `BudgetSpec`, `CostSpec`,
@@ -37,13 +41,13 @@ A claim with no spec named is checked by nothing, and is marked so.
    `FingerprintSchemaSpec`, `SchemaStrictnessSpec`, `GraphBindingSpec`, `GraphVersionSpec`.
 4. **The `CheckpointStore` trait (`Checkpoint.scala`) and `InMemoryStore`.** Claims: write-once commits, the gate and
    lease operations, run binding, and atomicity of each. Checked by: the contract specs, which run the same
-   tests against both stores (`InMemoryContractSpec` here, `PostgresContractSpec` against real Postgres), plus
+   tests against both stores (`InMemoryContractSpec` here, `PostgresContractSpec` against real Postgres, needs Docker), plus
    `InMemoryLeaseSpec`, `LeaseLostSpec`, `NoneStoreGateSpec`, `NoneStoreBindingSpec`.
 5. **`store-postgres/.../PostgresStore.scala`.** Claims: the schema stamp rejects a database from another build; the
    per-run advisory locks make bind, rebind, adopt, delete, evaluate and decide atomic; two pools with a socket
    timeout on the lease pool; `renewRun` in autocommit. Checked by: `PostgresContractSpec`,
-   `PostgresSchemaStampSpec`, `MigrationDecisionSpec`, `PostgresRunBindingSpec`, `PostgresCrashRecoverySpec`,
-   `PostgresLeasePoolSpec`, `PostgresUnreachableSpec`. The race rates are in `CLAUDE.md` and `measurements/`;
+   `PostgresSchemaStampSpec`, `PostgresRunBindingSpec`, `PostgresCrashRecoverySpec`, `PostgresLeasePoolSpec` (all
+   of these need Docker), `PostgresUnreachableSpec`, `MigrationDecisionSpec` (offline). The race rates are in `CLAUDE.md` and `measurements/`;
    the in-suite race tests are tripwires, not proofs.
 6. **`RunLeasing.scala` and `RunLease.scala`.** Claims: claim, heartbeat and release in one uninterruptible acquire;
    a monotonic fence; the claim is bounded; the heartbeat runs on its own threads; a lease under 3 s is refused.
