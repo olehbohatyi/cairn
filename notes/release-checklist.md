@@ -29,8 +29,8 @@ Facts are from the repository as of this note; items marked "to verify" were not
    the account password. Still to verify: that the plugin publishes from sbt 2 as the build uses it, which only a
    real tag push shows. Namespace: per Central's documentation a portal account created through GitHub gets a
    verified `io.github.<username>` automatically; whether yours was is only visible on the portal. The release
-   path is in `notes/release-workflow.md`. There is no CI
-   configuration (`.github/workflows`) in the repository at all yet.
+   path is in `notes/release-workflow.md`. `ci.yml` exists (unpushed, never
+   run); there is no release workflow.
 6a. **Pre-release first (decided, awaiting your sign-off).** Central releases cannot be deleted, and two things are
    unproven until a real publish: `sbt-ci-release` 1.11.2 on sbt 2, and namespace verification. Publish `v0.1.0-RC1`
    first and make `v0.1.0` the second tag. The example's pin and `ClaimsExampleSpec`'s expected version follow
@@ -43,9 +43,9 @@ Facts are from the repository as of this note; items marked "to verify" were not
 7. **Docs build.** `sbt docs/mdoc` has not been run in this work; `docs/index.md` is the only page. Run it, and
    decide whether the README snippets that `ReadmeApiSpec` ties should instead be mdoc (CLAUDE.md names mdoc for
    this).
-8. **README status.** Line 7 says "Nothing is published yet. This README describes the target API and is written
-   before the implementation". Both halves are now wrong or about to be. Update at release; until then keep the
-   "What exists today" section as the honest part.
+8. **README status.** The status line now says nothing is published, the API is unstable through 0.x, the builder
+   example is the target and "What exists today" is what can be called. At release change "Nothing is published yet"
+   to the published version and update the dependency block's version.
 9. **`cairn-store-dbos`.** No implementation: its only file is an 8-line scaffold spec. Done: its build project now has
    `publish / skip := true`, so 0.1.0 cannot publish an empty artifact. Also done: the README module table says "planned, not built" and the
    "Relationship to other tools" paragraph says "planned". Not verifiable to this project's standard without a DBOS setup, and nothing in 0.1.0 depends on

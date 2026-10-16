@@ -517,8 +517,8 @@ healthy-run test in 19 of 19 results; it is ignored loudly below two cores). On 
 result from it may be the test and not a defect: read the first runs before calling one real. If it is ever tagged out
 of `testFast`, `testFast` no longer covers the saturation limit and this paragraph must say so.
 The example shows that the mechanisms work together, not provider fidelity: its spend follows from token counts
-the fixture's author chose. What it exercises and what it does not is listed in the predictions file. The repository
-has no CI configuration yet and no `LICENSE` file; `testAll` (`;test` over every module) includes the Docker spec,
+the fixture's author chose. What it exercises and what it does not is listed in the predictions file. CI is
+`.github/workflows/ci.yml` (never run; see the review guide); there is a `LICENSE`. `testAll` (`;test` over every module) includes the Docker spec,
 and `testFast` is the offline set a CI without Docker would run.
 
 ## Open decisions
