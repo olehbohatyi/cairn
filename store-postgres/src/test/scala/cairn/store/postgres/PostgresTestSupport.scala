@@ -5,7 +5,14 @@ import com.dimafeng.testcontainers.PostgreSQLContainer
 import org.testcontainers.utility.DockerImageName
 import zio.*
 
-/** Shared plumbing for the specs that need a real Postgres. Requires Docker. */
+/**
+ * Shared plumbing for the specs that need a real Postgres. Requires Docker.
+ *
+ * Clock: zio-test's default clock never advances on its own. A spec here that waits on real time (a
+ * lease heartbeat, a retry with a sleep, a poll) must run under `TestAspect.withLiveClock`, or it
+ * hangs until the suite timeout and any run lease it takes never renews. `PostgresLeasePoolSpec`,
+ * `PostgresRunBindingSpec` and `GateContract` do; a spec that only commits and reads needs nothing.
+ */
 object PostgresTestSupport:
 
   private val image = DockerImageName.parse("postgres:16-alpine")

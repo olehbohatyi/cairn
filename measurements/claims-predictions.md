@@ -115,7 +115,7 @@ summation in `costs` and the budget comparison, each of which has its own tests;
 provider's responses. The example shows that the mechanisms work together, not provider fidelity.
 
 Exercised: extract on replay, fan-out, a code `Verify`, a gate (held and not required), a budget (refusal before
-the call and a crossing after the commit), the run lease (taken, contended, released), `runOrSuspend` and
+the call and a crossing after the commit), the run lease (claimed, contended and released against Postgres; its renewal was NOT exercised in rounds 1 to 4, which ran on a frozen `TestClock`, see round 5), `runOrSuspend` and
 `resume`, a pool restart, write-once replay of committed nodes. Not exercised: `Loop`; a failing `Verify`
 (the judge always passes here); a `Deny` that stops the run (P6 sends the opposite decision after a grant, not a
 denial first); a crash in the middle of a graph (the restart is at the gate, between two runs, not a kill during
@@ -173,7 +173,7 @@ times. The generator now matches on the policy ids. This is a fixture-authoring 
 three repair prompts instead of two.
 
 Now exercised that round 1 listed as not: `Loop` (success and exhaustion), a failing `Verify`, and an interrupted run
-with a restart. Still not exercised: a process kill (a JVM that dies leaves its lease to expire; here the run is
+with a restart. Still not exercised (the process kill listed here was done in round 5): a process kill (a JVM that dies leaves its lease to expire; here the run is
 interrupted and the pools are closed, so the lease is released), `GraphVersion`, `rebind`, `adoptOrphan`, a failing
 fan-out branch, a `Deny` that stops the run, tiering, a model-judged `Verify`.
 
@@ -334,6 +334,10 @@ Run 2026-10-17 against Postgres 16 (testcontainers), the child JVM launched with
 - P26 met: the first attempt after the kill is `Left(RunBusy(_, "child", _, false))`, counts (0, 0, 0, 0, 0).
 - P27 met on 10 of 10 runs: the gap from the kill to the first successful takeover was 2381, 2648, 2704, 2795, 2808,
   2874, 2924, 2988, 3037 and 3071 ms for a 3000 ms lease renewed every 1000 ms. The predicted window was 1800 to 3600.
+  Fifteen later runs gave 2538 to 3071 ms in total (2381 to 3071 over all). The 3071 is 71 ms over the 3000 ms lease, which
+  the prediction's own window allows but a plain "expiry is the last renewal plus 3000" would not; the measure includes up
+  to 100 ms of polling and the survivor's own attempt (a bind and a claim round trip) and starts before the kill signal,
+  so the overshoot is plausibly that, but it was not isolated. The window 1800 to 3600 ms was a prediction, not a bound.
   The spread (about 700 ms) is the phase of the child's last renewal; the lower end observed, 2381, is above the
   theoretical 2000. The child's exit took 18 to 49 ms.
 - P28 met: `Right(decision)`, counts (0, 0, 0, 0, 1), 5 checkpoints, `costs` 4650: no model call, only the unfinished node.
