@@ -71,6 +71,11 @@ A claim with no spec named is checked by nothing, and is marked so.
 - **README "Known limits"** and the rest of the README prose. Only the "What exists today" snippet is tied
   (`ReadmeApiSpec`). Everything else can drift from the code unnoticed.
 - **`CLAUDE.md`'s numbers.** Test counts, race rates and timings are quoted from runs; nothing re-checks them.
+- **Heartbeat renewal in `GateSpec`, `HeldPropagationSpec` and `ResumeSpec`.** Those specs run gate-bearing graphs on
+  zio-test's `TestClock`, so the lease heartbeat in them is frozen and never renews. Their assertions do not depend on
+  renewal (they finish at once), so they are not wrong, but a reviewer should not read them as exercising it. Renewal is
+  exercised by `LeaseRunSpec` (driving `TestClock` deliberately), `SaturationSpec`, `PostgresLeasePoolSpec`,
+  `ClaimsAcceptanceSpec` (live clock since round 5) and the stall measurement.
 - **`.github/workflows/ci.yml`.** Ran green on its first three pushes (the job logs are the evidence, nothing in the
   repository re-checks it); its `all` (Docker) job has never run. The first run on a clean cache is the
   authoritative one: later runs reuse sbt 2's disk cache and print partial totals, so they say less. The `all` job's log

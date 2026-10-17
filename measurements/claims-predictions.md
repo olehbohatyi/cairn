@@ -399,6 +399,12 @@ Run 2026-10-17 against Postgres 16. P30 to P34 were met on the first run.
 - P34 met: the Grant by "alice" gave `Ran(Right(_))`, settle 1, and the audit has two rows ordered by time: the denial by
   "bob", then the grant by "alice".
 
+The two kills hit different points, and the results do not contradict each other. In round 5 (P25 to P29) the child was killed
+INSIDE `settle`, still running with the lease held, so the lease stayed held until it expired (a takeover after about 2.5
+to 3 s). In round 6 (P30 and P31) the child was killed AFTER its run had ended in `Left(Suspended)` at a pending gate: the
+run had already released the lease on the way out and holds no fiber, so the lease was free at once and the resume took
+about 100 ms.
+
 Mutations (each caught): a held run not releasing its lease (P30-P31 fails, and the other tests that suspend); `delete` keeping
 the gate rows (P32-P34 fails alone); committed nodes re-executed (P31 fails).
 
