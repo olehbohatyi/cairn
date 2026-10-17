@@ -143,6 +143,79 @@ object ClaimsAcceptanceSpec extends ZIOSpecDefault:
       .distinct
       .mkString(java.io.File.pathSeparator)
 
+  /**
+   * A second JVM running `KillableRun` against the same Postgres, with this test's class path. It
+   * is killed when the enclosing scope closes, however the test ends (a failed assertion, a
+   * timeout), so no JVM is left holding connections and a lease. Returns once the child has printed
+   * `ready`; fails, with everything it printed, if it exits first or says nothing for 90 s. Its
+   * output is drained by a daemon thread into a queue, so the wait can time out.
+   */
+  private def startChild(
+      mode: String,
+      runId: RunId,
+      fixturePath: String,
+      cfg: PostgresConfig,
+      leaseMillis: Long,
+      ready: String
+  ): ZIO[Scope, Throwable, Process] =
+    for
+      process <- ZIO.acquireRelease(ZIO.attemptBlocking {
+        val javaBin = java.nio.file.Paths
+          .get(java.lang.System.getProperty("java.home"), "bin", "java")
+          .toString
+        new ProcessBuilder(
+          javaBin,
+          "-cp",
+          childClasspath,
+          "cairn.examples.KillableRun",
+          cfg.jdbcUrl,
+          cfg.user,
+          cfg.password,
+          runId.value,
+          fixturePath,
+          leaseMillis.toString,
+          mode
+        ).redirectErrorStream(true).start()
+      })(p => ZIO.succeed(p.destroyForcibly()).unit)
+      lines = new java.util.concurrent.LinkedBlockingQueue[Option[String]]()
+      _ <- ZIO.succeed {
+        val t = new Thread(() =>
+          val reader =
+            new java.io.BufferedReader(new java.io.InputStreamReader(process.getInputStream))
+          Iterator
+            .continually(Option(reader.readLine()))
+            .takeWhile(_.isDefined)
+            .foreach(l => lines.put(l))
+          lines.put(None)
+        )
+        t.setDaemon(true)
+        t.start()
+      }
+      _ <- ZIO
+        .attemptBlocking {
+          val deadline = java.lang.System.nanoTime() + 90_000_000_000L
+          @scala.annotation.tailrec
+          def await(seen: List[String]): Either[String, Unit] =
+            val left = deadline - java.lang.System.nanoTime()
+            if left <= 0 then
+              Left(s"no $ready in 90 s; the child printed:\n${seen.reverse.mkString("\n")}")
+            else
+              Option(lines.poll(left, java.util.concurrent.TimeUnit.NANOSECONDS)) match
+                case None => await(seen)
+                case Some(None) =>
+                  Left(
+                    s"the child exited before $ready; its output:\n${seen.reverse.mkString("\n")}"
+                  )
+                case Some(Some(line)) if line == ready => Right(())
+                case Some(Some(other)) => await(other :: seen)
+          await(Nil)
+        }
+        .flatMap {
+          case Right(()) => ZIO.unit
+          case Left(why) => ZIO.fail(new RuntimeException(why))
+        }
+    yield process
+
   private def lease(holder: String): RunLease = RunLease.of(holder = holder).toOption.get
 
   private def total(costs: Chunk[Money]): Long = costs.map(_.micros).sum
@@ -972,65 +1045,8 @@ object ClaimsAcceptanceSpec extends ZIOSpecDefault:
           counts <- newCounts
           path <- fixture
           cfg = config(c)
-          // the child JVM: same classpath as this test, killed with SIGKILL once it says READY
-          // the finalizer kills the child however the test ends (a failed assertion, a timeout), so no JVM is left
-          // holding connections and a lease
-          process <- ZIO.acquireRelease(ZIO.attemptBlocking {
-            val javaBin = java.nio.file.Paths
-              .get(java.lang.System.getProperty("java.home"), "bin", "java")
-              .toString
-            new ProcessBuilder(
-              javaBin,
-              "-cp",
-              childClasspath,
-              "cairn.examples.KillableRun",
-              cfg.jdbcUrl,
-              cfg.user,
-              cfg.password,
-              runId.value,
-              path,
-              leaseMillis.toString
-            ).redirectErrorStream(true).start()
-          })(p => ZIO.succeed(p.destroyForcibly()).unit)
-          // the child's output is drained by a daemon thread into a queue, so waiting for READY can time out
-          lines = new java.util.concurrent.LinkedBlockingQueue[Option[String]]()
-          _ <- ZIO.succeed {
-            val t = new Thread(() =>
-              val reader =
-                new java.io.BufferedReader(new java.io.InputStreamReader(process.getInputStream))
-              Iterator
-                .continually(Option(reader.readLine()))
-                .takeWhile(_.isDefined)
-                .foreach(l => lines.put(l))
-              lines.put(None)
-            )
-            t.setDaemon(true)
-            t.start()
-          }
-          _ <- ZIO
-            .attemptBlocking {
-              val deadline = java.lang.System.nanoTime() + 90_000_000_000L
-              @scala.annotation.tailrec
-              def awaitReady(seen: List[String]): Either[String, Unit] =
-                val left = deadline - java.lang.System.nanoTime()
-                if left <= 0 then
-                  Left(s"no READY in 90 s; the child printed:\n${seen.reverse.mkString("\n")}")
-                else
-                  Option(lines.poll(left, java.util.concurrent.TimeUnit.NANOSECONDS)) match
-                    case None => awaitReady(seen)
-                    case Some(None) =>
-                      Left(
-                        s"the child exited before READY; its output:\n${seen.reverse.mkString("\n")}"
-                      )
-                    case Some(Some("READY")) => Right(())
-                    case Some(Some(other)) => awaitReady(other :: seen)
-              awaitReady(Nil)
-            }
-            .flatMap {
-              case Right(()) => ZIO.unit
-              case Left(why) => ZIO.fail(new RuntimeException(why))
-            }
-            .onError(_ => ZIO.succeed(process.destroyForcibly()).unit)
+          // the child JVM, killed with SIGKILL once it says READY; startChild kills it when the scope closes
+          process <- startChild("settle", runId, path, cfg, leaseMillis, "READY")
           out <- ZIO.scoped {
             for
               store <- openStore(c)
@@ -1107,6 +1123,174 @@ object ClaimsAcceptanceSpec extends ZIOSpecDefault:
           // P29
           free
         )
+      )
+    },
+    test(
+      "P30 P31 a kill with a gate pending: a suspended run holds nothing, the next process resumes at once"
+    ) {
+      val runId = RunId("claims-pending-kill-1")
+      ZIO.scoped(
+        for
+          c <- ZIO.service[PostgreSQLContainer]
+          counts <- newCounts
+          path <- fixture
+          cfg = config(c)
+          process <- startChild("suspended", runId, path, cfg, 3000L, "SUSPENDED")
+          out <- ZIO.scoped {
+            for
+              store <- openStore(c)
+              llm <- llmEnv(counts)
+              env = llm ++ ZEnvironment(store)
+              n0 <- checkpointsOf(store, runId)
+              spent0 <- die(store.costs(runId))
+              pending0 <- die(store.pendingGates(runId))
+              killed <- Clock.nanoTime
+              _ <- ZIO.attemptBlocking {
+                process.destroyForcibly()
+                process.waitFor()
+              }
+              free <- leaseFree(store, runId)
+              listed <- GateDecisions.pending(runId).provideEnvironment(ZEnvironment(store))
+              gate <- listed match
+                case PendingResult.Listed(live, stale) => ZIO.succeed((live, stale))
+                case PendingResult.RunNotBound => ZIO.dieMessage("run not bound")
+              resumed <- RunLease
+                .within(lease("survivor"))(
+                  Interpreter
+                    .resume(
+                      build(hooks(counts)),
+                      big,
+                      runId,
+                      gate._1.head,
+                      Decision.Grant,
+                      "alice",
+                      None
+                    )
+                )
+                .provideEnvironment(env)
+              done <- Clock.nanoTime
+              n1 <- checkpointsOf(store, runId)
+              spent1 <- die(store.costs(runId))
+            yield (
+              n0,
+              total(spent0),
+              pending0.size,
+              free,
+              gate._1.size,
+              gate._2.size,
+              resumed,
+              (done - killed) / 1000000L,
+              n1,
+              total(spent1)
+            )
+          }
+          (n0, spent0, pending0, free, live, stale, resumed, elapsedMs, n1, spent1) = out
+          snap <- counts.snapshot
+          _ <- Console.printLine(s"PENDINGKILL kill-to-resumed-ms=$elapsedMs")
+        yield assertTrue(
+          // P30
+          n0 == 4,
+          spent0 == 4650L,
+          pending0 == 1,
+          free,
+          // P31
+          live == 1 && stale == 0,
+          resumed match
+            case Resumed.Ran(Right(_)) => true
+            case _ => false,
+          snap == (0, 0, 0, 0, 1),
+          n1 == 5,
+          spent1 == 4650L,
+          elapsedMs < 3000L
+        )
+      )
+    },
+    test(
+      "P32 P33 P34 a denial is recovered by delete: the run starts over, the audit keeps both decisions"
+    ) {
+      val runId = RunId("claims-denied-delete-1")
+      for
+        c <- ZIO.service[PostgreSQLContainer]
+        counts <- newCounts
+        out <- ZIO.scoped {
+          for
+            store <- openStore(c)
+            llm <- llmEnv(counts)
+            env = llm ++ ZEnvironment(store)
+            suspend = RunLease
+              .within(lease("pod-1"))(Interpreter.runOrSuspend(build(hooks(counts)), big, runId))
+              .provideEnvironment(env)
+            pendingGate = GateDecisions
+              .pending(runId)
+              .provideEnvironment(ZEnvironment(store))
+              .flatMap {
+                case PendingResult.Listed(live, _) => ZIO.succeed(live.head)
+                case PendingResult.RunNotBound => ZIO.dieMessage("run not bound")
+              }
+            decide = (gate: PendingGate, d: Decision, by: String) =>
+              RunLease
+                .within(lease("pod-1"))(
+                  Interpreter.resume(build(hooks(counts)), big, runId, gate, d, by, None)
+                )
+                .provideEnvironment(env)
+            _ <- suspend
+            gate1 <- pendingGate
+            denied <- decide(gate1, Decision.Deny, "bob")
+            // P32
+            _ <- die(store.delete(runId))
+            n0 <- checkpointsOf(store, runId)
+            bound <- die(store.runBinding(runId))
+            pending0 <- die(store.pendingGates(runId))
+            free <- leaseFree(store, runId)
+            audit0 <- die(store.gateDecisions(runId))
+            // P33
+            again <- suspend
+            n1 <- checkpointsOf(store, runId)
+            spent1 <- die(store.costs(runId))
+            snap1 <- counts.snapshot
+            // P34
+            gate2 <- pendingGate
+            granted <- decide(gate2, Decision.Grant, "alice")
+            audit2 <- die(store.gateDecisions(runId))
+          yield (
+            denied,
+            n0,
+            bound,
+            pending0.size,
+            free,
+            audit0.size,
+            again,
+            n1,
+            total(spent1),
+            snap1,
+            granted,
+            audit2
+          )
+        }
+        (denied, n0, bound, pending0, free, audit0, again, n1, spent1, snap1, granted, audit2) = out
+        snap <- counts.snapshot
+      yield assertTrue(
+        // P32
+        denied match
+          case Resumed.DecidedButFailed(GraphError.ApprovalDenied(_, "bob", _)) => true
+          case _ => false,
+        n0 == 0,
+        bound.isEmpty,
+        pending0 == 0,
+        free,
+        audit0 == 1,
+        // P33: the denial is not inherited; the model is asked again (the fixture holds a second answer)
+        again.isLeft,
+        n1 == 4,
+        spent1 == 4650L,
+        snap1 == (2, 2, 2, 2, 0),
+        // P34
+        granted match
+          case Resumed.Ran(Right(_)) => true
+          case _ => false,
+        snap == (2, 2, 2, 2, 1),
+        audit2.sortBy(_.at).map(r => (r.decidedBy, r.decision)) ==
+          Chunk(("bob", Decision.Deny), ("alice", Decision.Grant))
       )
     },
     test("P9 a request that is not in the fixture is refused, not sent") {

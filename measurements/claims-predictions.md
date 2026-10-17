@@ -382,3 +382,28 @@ P33. The same `RunId` run again after the delete: `Left(Suspended)` at the gate 
      4 checkpoints, `costs` 4650 (only the new run's).
 P34. A Grant by "alice" on that new run gives `Ran(Right(_))`, settle 1, and the audit now has two rows in order: the
      denial by "bob", then the grant by "alice".
+
+## Round 6 verdicts
+
+Run 2026-10-17 against Postgres 16. P30 to P34 were met on the first run.
+
+- P30 met: the SIGKILLed child had left 4 checkpoints, one pending gate and `costs` 4650, and the lease was free at once
+  (a probe claim right after the kill was `Acquired`): a suspended run holds nothing.
+- P31 met: `GateDecisions.pending` listed one live gate and no stale; `resume` with a Grant gave `Ran(Right(_))` on the
+  first attempt, counts (0, 0, 0, 0, 1), 5 checkpoints, `costs` 4650. Kill to finished resume took 96 ms (one run of the
+  spec on this machine; the test asserts under 3000 ms, the lease of round 5, not the 96).
+- P32 met: after the Deny (`DecidedButFailed(ApprovalDenied(_, "bob", _))`) and `delete`: 0 checkpoints, no binding, no pending
+  gate, the lease claimable, and the audit still has its one row.
+- P33 met: the rerun gave `Left(Suspended)`, the model was called a second time, counts (2, 2, 2, 2, 0), 4 checkpoints,
+  `costs` 4650.
+- P34 met: the Grant by "alice" gave `Ran(Right(_))`, settle 1, and the audit has two rows ordered by time: the denial by
+  "bob", then the grant by "alice".
+
+Mutations (each caught): a held run not releasing its lease (P30-P31 fails, and the other tests that suspend); `delete` keeping
+the gate rows (P32-P34 fails alone); committed nodes re-executed (P31 fails).
+
+To record the cost of this recovery path honestly: a denial is recovered only by `delete`, which discards the run's
+committed work, so the re-run asks the model again and spends again (P33). That is the documented design, not a defect.
+
+Now exercised in addition: a kill while a gate is pending, and recovery from a denial by `delete`. Still not exercised: tiering
+and a model-judged `Verify`.

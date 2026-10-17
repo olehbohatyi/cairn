@@ -33,6 +33,7 @@ object KillableRun extends ZIOAppDefault:
           )
         )
         .mapError(new RuntimeException(_))
+      mode = if args.length > 6 then args(6) else "settle"
       hooks = Hooks.none.copy(beforeSettle = Console.printLine("READY").orDie *> ZIO.never)
       _ <- ZIO.scoped {
         for
@@ -41,9 +42,20 @@ object KillableRun extends ZIOAppDefault:
             .build
             .map(_.get[CheckpointStore])
           llm <- RecordingLlmClient.replay(fixture).build
-          _ <- RunLease
-            .within(lease)(Interpreter.runOrSuspend(build(hooks), small, runId))
-            .provideEnvironment(llm ++ ZEnvironment(store))
+          env = llm ++ ZEnvironment(store)
+          _ <-
+            if mode == "suspended" then
+              RunLease
+                .within(lease)(Interpreter.runOrSuspend(build(Hooks.none), big, runId))
+                .provideEnvironment(env)
+                .flatMap(r =>
+                  Console.printLine(if r.isLeft then "SUSPENDED" else "UNEXPECTED").orDie
+                ) *>
+                ZIO.never
+            else
+              RunLease
+                .within(lease)(Interpreter.runOrSuspend(build(hooks), small, runId))
+                .provideEnvironment(env)
         yield ()
       }
     yield ()

@@ -35,9 +35,9 @@ object GenerateClaimsFixture extends ZIOAppDefault:
    */
   def run =
     (for
-      _ <- ZIO.foreachDiscard(List(ClaimsExample.big, ClaimsExample.small, ClaimsExample.zero))(r =>
-        ClaimsExample.extract.run(r)
-      )
+      _ <- ZIO.foreachDiscard(
+        List(ClaimsExample.big, ClaimsExample.big, ClaimsExample.small, ClaimsExample.zero)
+      )(r => ClaimsExample.extract.run(r))
       store <- InMemoryStore.make
       env = ZEnvironment[CheckpointStore](store)
       _ <- ZIO.foreachDiscard(List(ClaimsExample.repair, ClaimsExample.hopeless))(r =>

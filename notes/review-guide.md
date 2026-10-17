@@ -60,9 +60,9 @@ A claim with no spec named is checked by nothing, and is marked so.
 8. **The claims example and its predictions.** `examples/src/main/scala/cairn/examples/ClaimsExample.scala`,
    `measurements/claims-predictions.md`. Claims: the mechanisms work together on Postgres with a replayed model.
    Checked by: `ClaimsAcceptanceSpec` (needs Docker), `ClaimsExampleSpec`. Read "What could have been wrong" in the
-   predictions file for what it does not show: no provider fidelity, no tiering, no model-judged `Verify`. Rounds 2 to 5
+   predictions file for what it does not show: no provider fidelity, no tiering, no model-judged `Verify`. Rounds 2 to 6
    added a failing `Verify`, a `Loop`, an interrupted run, a failing fan-out branch, a `Deny`, `GraphVersion`, `rebind`,
-   `adoptOrphan`, and a SIGKILLed second JVM whose lease expires and whose run another process finishes. The spec runs
+   `adoptOrphan`, a SIGKILLed second JVM whose lease expires and whose run another process finishes, a SIGKILL while a gate is pending (nothing held, the next process resumes at once) and a denial recovered by `delete`. The spec runs
    on the live clock; until round 5 it ran on `TestClock`, so earlier rounds' leases were claimed and released but never
    renewed.
 
