@@ -357,3 +357,28 @@ not of renewal.
 
 Still not exercised: tiering, a model-judged `Verify`, recovery from a denial by `delete`, and a kill while the child
 holds a gate-pending run (here the child is killed inside `settle`).
+
+---
+
+# Round 6: a kill with a gate pending, and recovery from a denial by delete (predictions written before the code)
+
+Committed before `KillableRun` gains a second mode, before the fixture holds a second answer for the BIG claim, and before
+the acceptance spec gains these tests. Counts (llm, fraud, estimate, judge, settle).
+
+The kill with a gate pending is the Friday-to-Monday case: a run is held for a human, and the process that held it dies.
+
+P30. A child JVM runs the BIG claim to the gate (`Left(Suspended)`), prints `SUSPENDED`, and idles. Killed with SIGKILL:
+     4 checkpoints, one pending gate, `costs` 4650, and the lease is FREE at once (a probe claim right after the kill is
+     `Acquired`), because a suspended run holds nothing: no fiber, no thread, no lease.
+P31. A new process: `GateDecisions.pending` is `Listed(live = 1, stale = 0)`; `resume` with a Grant by "alice" gives
+     `Ran(Right(decision))` on the FIRST attempt (no `RunBusy`, no wait for any expiry); counts (0, 0, 0, 0, 1): no model
+     call, only `settle` ran; 5 checkpoints; `costs` 4650. The time from the kill to the finished resume is reported and is
+     well under the 3000 ms lease of round 5.
+P32. Recovery from a denial: BIG suspended in the parent's process, `resume` with a Deny by "bob" gives
+     `DecidedButFailed(ApprovalDenied(_, "bob", _))`. `delete(runId)` then leaves 0 checkpoints, no binding, no pending
+     gate and no lease, while the decision audit still has its one row (it outlives `delete`).
+P33. The same `RunId` run again after the delete: `Left(Suspended)` at the gate (the denial is not inherited), with the model
+     called a second time (the fixture then holds two answers for this request): counts over both runs (2, 2, 2, 2, 0),
+     4 checkpoints, `costs` 4650 (only the new run's).
+P34. A Grant by "alice" on that new run gives `Ran(Right(_))`, settle 1, and the audit now has two rows in order: the
+     denial by "bob", then the grant by "alice".
