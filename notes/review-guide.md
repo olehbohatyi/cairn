@@ -77,7 +77,8 @@ A claim with no spec named is checked by nothing, and is marked so.
   exercised by `LeaseRunSpec` (driving `TestClock` deliberately), `SaturationSpec`, `PostgresLeasePoolSpec`,
   `ClaimsAcceptanceSpec` (live clock since round 5) and the stall measurement.
 - **`.github/workflows/ci.yml`.** Ran green on its first three pushes (the job logs are the evidence, nothing in the
-  repository re-checks it); its `all` (Docker) job has never run. The first run on a clean cache is the
+  repository re-checks it). Its manual `all` (Docker) job ran three times and passed (`38916599171`, `39017577964`,
+  `39076499920`), the last with the three child-JVM kill tests on a hosted runner; Docker on any other runner is unverified. The first run on a clean cache is the
   authoritative one: later runs reuse sbt 2's disk cache and print partial totals, so they say less. The `all` job's log
   proves the suites ran and passed, not their totals: under `;test` sbt prints only the last suite's summary per module.
 - **The `notes/` files** (`currency-field.md`, `release-checklist.md`, `release-workflow.md`, this guide). Their
@@ -97,7 +98,7 @@ A claim with no spec named is checked by nothing, and is marked so.
 - **The release path.** Parked. `notes/release-checklist.md` and `notes/release-workflow.md` list what a first
   publish needs; no release workflow, secrets, GPG key or Central token exist, and nothing is on Maven Central.
 - **CI.** `ci.yml` ran green on JDK 17 and 21 on its first three pushes (see `CLAUDE.md`). The manual `all` (Docker)
-  job has never run.
+  job ran three times and passed (see above).
 - **`SaturationSpec` is in `testFast`.** It is a real-clock test sized from the core count; on a hosted runner with
   fewer cores a red result may be the test and not a defect.
 - **Unexplained or unresolved, from `CLAUDE.md`:** the SSL-probe flake seen in early Postgres runs; the 9 to 14 ms

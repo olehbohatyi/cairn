@@ -479,7 +479,7 @@ week 3, and real usage reshapes the API faster than design discussion.
 
 ## Dogfooding
 
-The library's own CI runs an agent graph over incoming PRs: four parallel
+Intended, not built (`ci.yml` runs the build, lint and tests only, and no `VERDICT:` parser exists): the library's own CI is to run an agent graph over incoming PRs: four parallel
 reviewers (security, API ergonomics, docs-sync, coverage) into an aggregator,
 then an asymmetric verifier with fresh context and a fail-closed verdict.
 Reuse the calibration work from `agent-patterns-lab` rather than redoing it.
@@ -530,15 +530,14 @@ expiry near 1200 ms: about 550 to 750 ms after the fence on the hosted runner, a
 assert these timings, so nothing failed. Whether the 5 s default margin covers a hosted runner is a judgement, not a
 measurement: these delays are well under a second, which suggests it does, and nothing was run at the default.
 The first run on a clean cache is the authoritative one; later runs reuse sbt 2's disk cache and say less. The disk
-cache was left on deliberately (the runs are 2 to 4 minutes, so disabling it is a cost-benefit call that was not made). The Docker `all` job has
-never run.
+cache was left on deliberately (the runs are 2 to 4 minutes, so disabling it is a cost-benefit call that was not made). `ci.yml` has run since 2026-10-16: 11 push runs listed by `gh run list` (10 passed, 1 cancelled by the next push). Its manual `all` (Docker) job ran three times and passed (runs `38916599171`, `39017577964`, `39076499920`); the last included the three child-JVM kill tests (`ClaimsAcceptanceSpec` P25-P34) on a GitHub-hosted runner. Not verified: per-module totals from the `all` log (`;test` prints only the last suite per module), and Docker on any runner other than GitHub's ubuntu.
 `SaturationSpec` stays in `testFast` (decided: its current assertions held in 25 of 25 runs at margin 400 ms and the
 healthy-run test in 19 of 19 results; it is ignored loudly below two cores). On a hosted CI runner with fewer cores a red
 result from it may be the test and not a defect: read the first runs before calling one real. If it is ever tagged out
 of `testFast`, `testFast` no longer covers the saturation limit and this paragraph must say so.
 The example shows that the mechanisms work together, not provider fidelity: its spend follows from token counts
 the fixture's author chose. What it exercises and what it does not is listed in the predictions file. CI is
-`.github/workflows/ci.yml` (never run; see the review guide); there is a `LICENSE`. `testAll` (`;test` over every module) includes the Docker spec,
+`.github/workflows/ci.yml` (see above and the review guide); there is a `LICENSE`. `testAll` (`;test` over every module) includes the Docker spec,
 and `testFast` is the offline set a CI without Docker would run.
 
 ## Open decisions
@@ -570,20 +569,22 @@ Recorded at the code that would change, not just here.
   its own - so that test proves composition, not that `Seq`'s own fix is
   load-bearing, and its doc comment says so rather than overclaiming.
 
-  Still not closed, and not enforced: the design assumes one `RunId` per graph
-  invocation, and nothing in `Interpreter` checks that. Two different root
-  graphs run under one `RunId` whose root nodes share a literal id are a
-  caller error the type system does not catch, because `qualify` is the
-  identity at the graph's own root position. Reproduced, not reasoned
-  (in-memory store): the second graph never reaches `commit`, because `effect`
-  calls `get` first and finds the first graph's checkpoint. With the same
-  output type it silently returns the first graph's value (`Right(6)` where
-  that graph alone would have produced `500`); with a different output type it
-  fails typed, `StoreFailed(DecodeFailed(...))`. So the same-type case is
-  silent wrong data, not a loud error. The checkpoint contract's "the caller
+  Still open, narrowed by the graph guard (see "Graph identity under a reused
+  `RunId`"): the design assumes one graph per `RunId`, and `qualify` is the
+  identity at the graph's own root position, so two root graphs whose root
+  nodes share a literal id address the same key. Two different *structures*
+  under one `RunId` now fail with `StoreFailed(GraphMismatch)` before any node
+  runs (`GraphBindingSpec`). The same structure with a different closure is
+  still accepted, and replays the old value: reproduced on the in-memory store,
+  the second graph never reaches `commit`, because `effect` calls `get` first
+  and finds the first graph's checkpoint, so with the same output type it
+  silently returns the first graph's value (`Right(6)` where that graph alone
+  would have produced `500`). That is pinned as a known limit by the `LIMIT:`
+  test in `GraphBindingSpec` ("a graph that differs only in a closure is not
+  noticed, and replays the old value"). A caller-supplied `GraphVersion` closes
+  it only if the caller bumps it. The checkpoint contract's "the caller
   supplies `runId`... a retried request, a redelivered message and a restarted
-  pod must all arrive with the same id" is the only thing steering callers
-  away from it.
+  pod must all arrive with the same id" is what steers callers away from it.
 - **Verdict keys collided with node keys: FIXED.** Invariant #5 ("no path to
   success bypasses a `Verify`") was false for any graph whose `Verify` inner was
   an `Effect` named `judge`, and `Loop`'s accept had the same hole for a body
@@ -641,11 +642,12 @@ Recorded at the code that would change, not just here.
   failed Effects at different positions with the same id are indistinguishable
   in the audit trail; the budget is unaffected, since it sums everything. Not
   fixed here. `Path.walk` places a `Gate`'s inner under the owner's own id, like
-  `Loop` and `Verify`; the interpreter does not run a `Gate` yet, and when it does
-  it must descend with `path.underOwner`, and `PositionDriftSpec` must get a
-  `Gate` case in the same change, so the two spellings cannot drift. The
-  fingerprint writes a `gate` line and places the inner the same way
-  (`FingerprintSpec`, one-node `Gate` literal), so that change touches it too.
+  `Loop` and `Verify`. The interpreter runs a `Gate` (`Interpreter.gate`) and
+  descends into its inner node with `path.underOwner`, the same spelling; the
+  gate case of `PositionDriftSpec` (`store-memory`, "a Gate's inner sits under
+  the gate's id, and every gate is evaluated at its walk key") holds the two
+  together. The fingerprint writes a `gate` line and places the inner the same
+  way (`FingerprintSpec`, one-node `Gate` literal).
 - **Storage-schema stamp: BUILT (`store-postgres`).** `cairn_schema_version`
   holds one row, enforced by a `BOOLEAN PRIMARY KEY CHECK`, with the version
   this build writes (`PostgresStore.SchemaVersion`, now 5: see the verdict-key,
@@ -1090,7 +1092,7 @@ Recorded at the code that would change, not just here.
   decision, a positioning one — unresolved.
 - **`sttp-ai` is a neighbour, not just a dependency declined.** At 0.11.0 it
   ships structured outputs, tool calling, an agent loop, and an
-  `agent-testkit` module that overlaps with the planned `cairn-testkit`. It
+  `agent-testkit` module that overlaps with `cairn-testkit` (built; `RecordingLlmClient`). It
   does no durable checkpointing and no graph, so cairn's differentiator
   (durability + the graph ADT) holds — but that's the argument that needs
   making explicitly if the question ever comes up, not an assumption to leave
@@ -1200,7 +1202,7 @@ Recorded at the code that would change, not just here.
     stalls past its lease overlaps the next holder and both can run, and bill, the
     same uncommitted nodes. Writes are write-once per key, so state is not
     corrupted. The longest stall a holder survives before its heartbeat is missed
-    is a number to measure when the claim step is built, and the idempotency key
+    was measured (see "Stall measurement" below), and the idempotency key
     is a mitigation only for callers who pass it through; nothing in cairn forces
     them to.
 
@@ -1295,9 +1297,9 @@ Recorded at the code that would change, not just here.
     `releaseRun` take no lock because no pair showed an anomaly without one: no
     lock and no evidence either way, and a lock would cost a round trip per
     heartbeat.
-  - Not measured: a claim racing a gate-bearing `Interpreter.run` (there is no
-    such run until step c), and the longest stall a holder survives (there is no
-    heartbeat until step c).
+  - Not measured when step (b) was written: a claim racing a gate-bearing
+    `Interpreter.run`, and the longest stall a holder survives. Both exist since
+    step (c): `OverlapSpec` races two holders, and the stall measurement is below.
   - Cost, one connection, real Postgres, a container on the same host, median of
     7 trials of 300 calls: `claimRun` 2.08 ms (1.94 to 2.51), `renewRun` 1.04
     (0.94 to 1.16), `releaseRun` of a token that matches nothing 0.87,
