@@ -101,6 +101,9 @@ A claim with no spec named is checked by nothing, and is marked so.
   job ran three times and passed (see above).
 - **`SaturationSpec` is in `testFast`.** It is a real-clock test sized from the core count; on a hosted runner with
   fewer cores a red result may be the test and not a defect.
+  Its non-yielding test failed once in 7 attempts at one commit on hosted JDK 17 (an observation, not a rate; the stronger evidence of poor hosted timing is the yielding node, interrupted after the lease expired in all six passing runs) and was loosened: it no longer
+  asserts that the stop lands, only the overlap and that the outcome is stopped-or-ran-on. The fence itself is held by
+  the yielding test and `LeaseRunSpec`; the non-yielding test would not notice the fence removed.
 - **Unexplained or unresolved, from `CLAUDE.md`:** the SSL-probe flake seen in early Postgres runs; the 9 to 14 ms
   gap between two stall-measurement runs; the idle cost of the heartbeat executor (not resolved at the sample
   size); a lease at the 30 s default was never run; `core` only was tested on Scala 3.3.8.

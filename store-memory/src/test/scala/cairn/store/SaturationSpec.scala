@@ -186,17 +186,31 @@ object SaturationSpec extends ZIOSpecDefault:
           )
       }
     },
-    // On a hosted runner this test has passed with `interrupted = None`: the node ended before it saw its
-    // interrupt, so that run exercised nothing about interruption. A green result here shows the run stops
-    // as `Unconfirmed` and the next node never runs, not that a non-yielding node can be interrupted.
+    // The limit this test pins: a node that never yields runs on past the takeover. Whether the stop then
+    // lands before the next node starts is a race between the stop and the continuation on a saturated
+    // default executor, so it is not asserted. Three outcomes were seen on hosted JDK 17 runners: the node saw
+    // the interrupt at its end and the run stopped; the node saw nothing and the run still stopped before the
+    // next node; the node saw nothing and the run went on to the next node and finished (one run in seven,
+    // `interrupted = None, afterRan = 1, Right`). The first two are "stopped", the third is "ran on", and
+    // either is the documented limit. What is asserted: the takeover came before the holder returned (the
+    // overlap), the outcome is exactly one of the two (never a different error, never a stop with the next
+    // node run), and a node that did see the interrupt means the run stopped.
+    // This test stays green with the fence removed (the run then "ran on"). It does not hold the fence: the
+    // yielding test above (`unconfirmed`, `afterRan == 0`) and `LeaseRunSpec` do.
     test(
       "renewals hang, the node never yields: it runs on past the takeover (the limit, not a guarantee)"
     ) {
       hung(yielding = false).flatMap { t =>
+        val stopped = unconfirmed(t.result) && t.afterRan == 0
+        val ranOn = t.result == Right(Right(1)) && t.afterRan == 1
         Console
           .printLine(s"SATURATION non-yielding $t")
           .as(
-            assertTrue(unconfirmed(t.result), t.afterRan == 0, t.claimed.isDefined)
+            assertTrue(
+              t.claimed.exists(_ < t.returned),
+              stopped || ranOn,
+              t.interrupted.isEmpty || stopped
+            )
           )
       }
     }

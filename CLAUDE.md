@@ -532,7 +532,13 @@ measurement: these delays are well under a second, which suggests it does, and n
 The first run on a clean cache is the authoritative one; later runs reuse sbt 2's disk cache and say less. The disk
 cache was left on deliberately (the runs are 2 to 4 minutes, so disabling it is a cost-benefit call that was not made). `ci.yml` has run since 2026-10-16: 11 push runs listed by `gh run list` (10 passed, 1 cancelled by the next push). Its manual `all` (Docker) job ran three times and passed (runs `38916599171`, `39017577964`, `39076499920`); the last included the three child-JVM kill tests (`ClaimsAcceptanceSpec` P25-P34) on a GitHub-hosted runner. Not verified: per-module totals from the `all` log (`;test` prints only the last suite per module), and Docker on any runner other than GitHub's ubuntu.
 `SaturationSpec` stays in `testFast` (decided: its current assertions held in 25 of 25 runs at margin 400 ms and the
-healthy-run test in 19 of 19 results; it is ignored loudly below two cores). On a hosted CI runner with fewer cores a red
+healthy-run test in 19 of 19 results; it is ignored loudly below two cores). On 2026-10-18 its non-yielding test
+failed once on a hosted JDK 17 runner, on a docs-only commit (run 39135840787, the node saw no interrupt and the run
+went on to the next node and finished: `interrupted = None, afterRan = 1, Right`); its re-run and five more runs of the
+same commit passed on JDK 17: one failure among 7 attempts, an observation and not a rate (at that sample it fits anything
+from a few percent to over half). The stronger evidence that hosted timing is poor is the yielding node: in all six passing
+JDK 17 runs it was interrupted at 1261 to 2010 ms against a lease that expires near 1200 ms. That test's non-yielding
+assertions no longer depend on the stop landing (see the heartbeat executor bullet). On a hosted CI runner with fewer cores a red
 result from it may be the test and not a defect: read the first runs before calling one real. If it is ever tagged out
 of `testFast`, `testFast` no longer covers the saturation limit and this paragraph must say so.
 The example shows that the mechanisms work together, not provider fidelity: its spend follows from token counts
@@ -1571,7 +1577,9 @@ Recorded at the code that would change, not just here.
     runs (a node placed after the busy one ran 0 times in every run; with the race
     that acts on the heartbeat's signal removed, the node after it runs and the test
     fails), and prints the timings. A node that never yields was interrupted when
-    its 2 s of work ended, at 2011 to 2026 ms, 25 runs: the claimer, polling from its
+    its 2 s of work ended (on hosted JDK 17 not always: the node can end without having seen the interrupt, and the run
+    then either still stops before the next node or goes on to it and finishes (seen once in seven attempts); the test asserts the
+    takeover came before the holder returned and that the outcome is one of those two, not that the stop landed), at 2011 to 2026 ms, 25 runs: the claimer, polling from its
     own thread, took the lease at about 1203 to 1217 ms, an overlap of 787 to 1141
     ms (and 2503 ms in one earlier run). That is the limit. For a node that does yield, the stop is
     observed and not tested: nothing in the suite asserts that it stops before expiry,
