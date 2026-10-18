@@ -1424,6 +1424,7 @@ Recorded at the code that would change, not just here.
     is, a renewal is abandoned after `renewEvery` (`disconnect` plus a timeout; an
     uninterruptible call does not stall the tick, tested) and only one is in
     flight at a time, so a hung call holds one connection and not one per tick.
+    Observed once, unexplained: on a hosted JDK 21 run (`39144368230`, commit `d2ba004`) the fence did not take effect in `SaturationSpec`'s yielding test: the node yielding every 50 ms ran to its end, was never interrupted and the next node ran (`interrupted = None, afterRan = 1, Right`), the same outcome as the fence removed. Under investigation; until it is explained, do not read the fence as a guarantee on a loaded 2-core host.
   - Limits, stated. The fence assumes the holder's monotonic clock and the store's
     tick at the same rate; on Linux `nanoTime` may not count a host suspend, so
     after one the holder cannot see the gap and only its next renewal reveals the
