@@ -1,5 +1,6 @@
 # First ran green on 2026-10-16 (runs 38908479212, 38910144405, 38912867047): sbt 2.0.9 (runner 2.0.10),
-# JDK 17.0.20 and 21.0.12 both passed, the caches saved. The `all` job below has never run.
+# JDK 17.0.20 and 21.0.12 both passed, the caches saved. The `all` job below ran three times and passed (runs
+# 38916599171, 39017577964, 39076499920).
 # The first run on a clean cache is the authoritative one: later runs reuse sbt 2's disk cache and
 # print partial totals. The cache stays on (runs are short; disabling it is a cost-benefit call not made).
 # No secrets are used or needed here.

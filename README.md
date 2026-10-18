@@ -35,9 +35,10 @@ libraryDependencies ++= Seq(
 )
 ```
 
-This is the target API, not what is built. The builder (`Graph[...]`, `.node`,
-`.fanOut`, `.approvalGate`, `.withBudget`, `.withCheckpoints`) does not exist yet;
-"What exists today" below is the API you can call now.
+This is the target API, not what is built, and nothing is published, so the coordinates above do not
+resolve yet. The builder (`Graph[...]`, `.node`, `.fanOut`, `.approvalGate`, `.withBudget`,
+`.withCheckpoints`) does not exist yet, nor do `freshContext` and `Verdict.defaultFail`; "What exists
+today" below is the API you can call now.
 
 ```scala
 import cairn.*
@@ -60,6 +61,10 @@ claim.run(request)
 ```
 
 ## What each line buys you
+
+These describe the target builder above. The mechanisms behind them exist today as nodes and
+interpreters (`Node.Effect`, `FanOut`, `Verify`, `Gate`, `Budget.within`, the stores); the builder
+methods do not.
 
 `.structured[ClaimData]` — the model's answer is parsed into your case class or
 the node fails. The `Schema` derivation produces both the JSON Schema sent to
@@ -137,10 +142,10 @@ A graph with a `Gate` takes a lease on its run while it executes, renewed by a h
 process resuming the same run does not execute and bill the same nodes at once. Configure it with
 `RunLease.within(RunLease.of(lease = ...).toOption.get)`. A lease under 3 s is refused unless
 `allowShortLease = true`: a 500 ms lease false-stopped a healthy run on a loopback Postgres, and a
-round trip of 308 ms was seen. The heartbeat runs on ZIO's default executor, so a node that burns CPU
-without yielding on every core can starve it, which would stop the run as a lost lease (not tried
-with a leased run). A holder that loses its lease stops itself before the lease expires, but a node
-already running finishes first, so two holders can briefly overlap; checkpoints are write-once, so the
+round trip of 308 ms was seen. The heartbeat runs on two threads of its own, so a node that burns CPU
+without yielding on every core does not starve the renewals (`SaturationSpec`). A holder that
+loses its lease is told to stop before the lease expires, but a node already running finishes first
+(see below), so two holders can briefly overlap; checkpoints are write-once, so the
 state stays consistent, and the cost is a node run (and billed) twice. That is what the idempotency
 key is for. `RunBusy.mayHavePartlyRun` says which of the two situations a busy run is in.
 
@@ -183,10 +188,12 @@ ZIO is the right answer and we will tell you so.
 ## How it works
 
 The graph is a value, not a function — a small ADT interpreted separately. That
-buys four things a closure-based DSL cannot: validation of the whole graph at
-startup, deterministic replay, a serializable structure for tooling, and
-cross-cutting concerns (budget, tiering, tracing) as interpreters that wrap any
-graph without node code knowing they exist.
+buys four things a closure-based DSL cannot: a check, at the start of a run, that
+the graph still matches the one the run began with (not a validation of the whole
+graph), deterministic replay, a canonical text of the structure for tooling (the
+closures inside nodes stay opaque), and cross-cutting concerns as interpreters
+that wrap any graph without node code knowing they exist. The budget is built;
+tiering and tracing are not.
 
 **Checkpoints.** One row per `(runId, nodeId, attempt)` holding the node's
 output encoded via its `Schema`, plus cost and token counts. Write-once, never
@@ -207,7 +214,8 @@ Anyone claiming exactly-once across a third-party API is selling something.
 
 ## Testing
 
-Swap one line and the whole workflow becomes an offline unit test:
+Swap one line and the whole workflow becomes an offline unit test (target API again; today you provide
+`InMemoryStore` and `RecordingLlmClient.replay` as layers to the nodes you built):
 
 ```scala
 claim.withCheckpoints(InMemory.store)
@@ -259,7 +267,7 @@ check exactly that for the stores in this repository.
 cairn is not a durable execution engine and does not try to be one. Temporal,
 Restate and DBOS solve persistence and replay, and the planned `cairn-store-dbos`
 would delegate to DBOS rather than compete with it. cairn is the layer above: typed agent
-orchestration, budgets, model tiering, fail-closed verification, approval gates.
+orchestration, budgets, fail-closed verification, approval gates, and model tiering (planned).
 
 The closest analogue is LangGraph, which has no JVM equivalent. The difference
 is the type system — `ZIO[R, E, A]` makes a node's dependencies and failure
@@ -277,17 +285,18 @@ so, it is the kind of signal that changes the decision.
 
 | | |
 |---|---|
-| 0.1 | core graph, LLM nodes, budget, tiering, verification, loops, Postgres store, approval gates |
+| 0.1 | core graph, LLM nodes, budget, verification, loops, Postgres store, approval gates (tiering is not built yet) |
 | 0.2 | streaming input (Kafka), `keyBy` deduplication |
 | 0.3 | replay console — inspect a run, re-execute from any node against new code |
 | later | MCP server, gRPC nodes, binary-compatibility guarantees |
 
 ## Contributing
 
-Issues and discussion welcome. The library's own CI runs a cairn graph over
-incoming pull requests: four parallel reviewers into an aggregator, then an
-asymmetric verifier with fresh context and a fail-closed verdict. It is the
-best demonstration we have, and it occasionally disagrees with the maintainer.
+Issues and discussion welcome.
+
+**Planned, not built:** the library's own CI is meant to run a cairn graph over incoming pull requests:
+four parallel reviewers into an aggregator, then an asymmetric verifier with fresh context and a
+fail-closed verdict. Today `ci.yml` builds, lints and runs the tests only.
 
 ## License
 
