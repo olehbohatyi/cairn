@@ -108,7 +108,8 @@ A claim with no spec named is checked by nothing, and is marked so.
   stop taking effect only after the node ended (run 39174303938, `afterRan = 0`, `interrupted = None`). The last two are
   unexplained and the test is unchanged. The stronger finding is the distribution: on hosted runners a node that yields
   was interrupted only when its work ended in 7 of 10 runs on each JDK, so "yielding" there behaves almost like
-  "non-yielding". The fence itself is held by the yielding test and `LeaseRunSpec`; the non-yielding test would not notice
+  "non-yielding". Not reproduced in a Linux container with a CPU quota or pinned cores (120 of 120 passed) or on the laptop at
+  2 processors, loaded or not (140 of 140): see `CLAUDE.md` for the configurations and the image digest. The fence itself is held by the yielding test and `LeaseRunSpec`; the non-yielding test would not notice
   the fence removed.
 - **Unexplained or unresolved, from `CLAUDE.md`:** the SSL-probe flake seen in early Postgres runs; the 9 to 14 ms
   gap between two stall-measurement runs; the idle cost of the heartbeat executor (not resolved at the sample

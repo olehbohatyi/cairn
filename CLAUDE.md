@@ -550,7 +550,15 @@ stopped only after the node ended), 1204, 1956. Interrupted before the expiry (1
 JDK 21. At or after about 1750 ms, when the node's work ended or nearly: 7 of 10 on each. On a hosted runner a node that
 yields is therefore often not stopped until it finishes, the same limit as a node that never yields, with the holder
 running about 800 ms past a takeover. The laptop figures in this file (107 to 568 ms after the fence's deadline) do not
-describe the hosted case, and "late" understates it. On a hosted CI runner with fewer cores a red
+describe the hosted case, and "late" understates it.
+Not reproduced elsewhere, a negative result: the same spec run as a plain `main` in a Linux container
+(`eclipse-temurin:21-jdk`, digest `sha256:23cc5734ff46e776f51ce66eb9ee08444fd47caabec0a95b7eb6e94be2d3696d`, JDK 21.0.12.1,
+on Docker Desktop's 4-CPU VM, 40 runs each) passed 40 of 40 under `--cpus=2 --memory=3g` (yielding node interrupted at 922
+to 1091 ms, median 966), 40 of 40 under `--cpus=2` (932 to 994 ms) and 40 of 40 pinned with `--cpuset-cpus=0,1` (961 to
+1003 ms; the non-yielding node ran on once). On the laptop, 100 of 100 passed at `-XX:ActiveProcessorCount=2` and 40 of 40
+with three external CPU hogs added. So CPU count, a CFS quota and core pinning did not reproduce the hosted behaviour; the
+hypothesis that a CPU quota explains it is not supported by this evidence, and it is not refuted either (the hosted runner's
+own virtualisation was not reproduced). Only a trace from a hosted run can show where the stop is delayed. On a hosted CI runner with fewer cores a red
 result from it may be the test and not a defect: read the first runs before calling one real. If it is ever tagged out
 of `testFast`, `testFast` no longer covers the saturation limit and this paragraph must say so.
 The example shows that the mechanisms work together, not provider fidelity: its spend follows from token counts
