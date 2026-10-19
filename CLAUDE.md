@@ -532,13 +532,25 @@ measurement: these delays are well under a second, which suggests it does, and n
 The first run on a clean cache is the authoritative one; later runs reuse sbt 2's disk cache and say less. The disk
 cache was left on deliberately (the runs are 2 to 4 minutes, so disabling it is a cost-benefit call that was not made). `ci.yml` has run since 2026-10-16: 11 push runs listed by `gh run list` (10 passed, 1 cancelled by the next push). Its manual `all` (Docker) job ran three times and passed (runs `38916599171`, `39017577964`, `39076499920`); the last included the three child-JVM kill tests (`ClaimsAcceptanceSpec` P25-P34) on a GitHub-hosted runner. Not verified: per-module totals from the `all` log (`;test` prints only the last suite per module), and Docker on any runner other than GitHub's ubuntu.
 `SaturationSpec` stays in `testFast` (decided: its current assertions held in 25 of 25 runs at margin 400 ms and the
-healthy-run test in 19 of 19 results; it is ignored loudly below two cores). On 2026-10-18 its non-yielding test
-failed once on a hosted JDK 17 runner, on a docs-only commit (run 39135840787, the node saw no interrupt and the run
-went on to the next node and finished: `interrupted = None, afterRan = 1, Right`); its re-run and five more runs of the
-same commit passed on JDK 17: one failure among 7 attempts, an observation and not a rate (at that sample it fits anything
-from a few percent to over half). The stronger evidence that hosted timing is poor is the yielding node: in all six passing
-JDK 17 runs it was interrupted at 1261 to 2010 ms against a lease that expires near 1200 ms. That test's non-yielding
-assertions no longer depend on the stop landing (see the heartbeat executor bullet). On a hosted CI runner with fewer cores a red
+healthy-run test in 19 of 19 results; it is ignored loudly below two cores). On 2026-10-18 and 19 it failed on hosted runners three times, in three different shapes, kept apart here.
+(1) Non-yielding test, JDK 17, run 39135840787 (commit 1f76d32): the node saw no interrupt and the run went on to the next
+node and finished (`interrupted = None, afterRan = 1, Right`); the other six attempts at that commit passed on JDK 17, and
+that test's assertions no longer depend on the stop landing (see the heartbeat executor bullet). (2) Yielding test, JDK 21,
+run 39144368230 (commit d2ba004): the fence's stop did not take effect before the next node (`interrupted = None,
+afterRan = 1, Right`), the same outcome as the fence removed. (3) Yielding test, JDK 21, run 39174303938 (same commit): the
+stop took effect only after the node had run all its slices (`interrupted = None, afterRan = 0, Left(Unconfirmed)`, returned
+at 2010 ms against a fence due near 800 ms and an expiry near 1200 ms). (2) and (3) fail different assertions
+(`afterRan == 0` and `interrupted.isDefined`), are unexplained, and the test is unchanged. Each is one failure among few
+attempts: an observation, not a rate.
+The distribution is the stronger finding. In ten dispatched runs at d2ba004 (39172436373, 39172693038, 39172966543,
+39173258907, 39173520119, 39173782096, 39174022391, 39174303938, 39174548920, 39174845420) the yielding node (a 50 ms slice
+then a yield, 2 s of work, fence due near 800 ms, expiry near 1200 ms) was interrupted at, in ms, on JDK 17: 957, 1860,
+2010, 2004, 2007, 1362, 1009, 2010, 2011, 2016; on JDK 21: 1252, 2012, 2029, 1757, 2009, 1904, 1007, never (run 39174303938,
+stopped only after the node ended), 1204, 1956. Interrupted before the expiry (1200 ms): 2 of 10 on JDK 17, 1 of 10 on
+JDK 21. At or after about 1750 ms, when the node's work ended or nearly: 7 of 10 on each. On a hosted runner a node that
+yields is therefore often not stopped until it finishes, the same limit as a node that never yields, with the holder
+running about 800 ms past a takeover. The laptop figures in this file (107 to 568 ms after the fence's deadline) do not
+describe the hosted case, and "late" understates it. On a hosted CI runner with fewer cores a red
 result from it may be the test and not a defect: read the first runs before calling one real. If it is ever tagged out
 of `testFast`, `testFast` no longer covers the saturation limit and this paragraph must say so.
 The example shows that the mechanisms work together, not provider fidelity: its spend follows from token counts
@@ -1424,7 +1436,7 @@ Recorded at the code that would change, not just here.
     is, a renewal is abandoned after `renewEvery` (`disconnect` plus a timeout; an
     uninterruptible call does not stall the tick, tested) and only one is in
     flight at a time, so a hung call holds one connection and not one per tick.
-    Observed once, unexplained: on a hosted JDK 21 run (`39144368230`, commit `d2ba004`) the fence did not take effect in `SaturationSpec`'s yielding test: the node yielding every 50 ms ran to its end, was never interrupted and the next node ran (`interrupted = None, afterRan = 1, Right`), the same outcome as the fence removed. Under investigation; until it is explained, do not read the fence as a guarantee on a loaded 2-core host.
+    Observed on hosted runners, unexplained (details and run ids in the CI paragraph under Commands): in `SaturationSpec`'s yielding test the fence's stop did not take effect before the next node in one run (`39144368230`, `afterRan = 1`, the outcome of the fence removed) and took effect only after the node had finished in another (`39174303938`, `afterRan = 0`); in 7 of 10 runs on each JDK the yielding node was interrupted only when its work ended. Under investigation; until it is explained, do not read the fence as a guarantee on a loaded 2-core host.
   - Limits, stated. The fence assumes the holder's monotonic clock and the store's
     tick at the same rate; on Linux `nanoTime` may not count a host suspend, so
     after one the holder cannot see the gap and only its next renewal reveals the
@@ -1566,7 +1578,8 @@ Recorded at the code that would change, not just here.
     (range 930 to 1272), that is about 170 ms after the fence's deadline (range 125
     to 467), and the run returned within about 5 ms of that. The store's expiry is
     1200 ms after the claim, so one run in 25 (1272 ms) was interrupted after the
-    lease had expired. A first version of the test, with a margin of 200 ms,
+    lease had expired. These are laptop figures: on a hosted 2-core runner the same node was most often interrupted only
+    when its work ended (CI paragraph under Commands). A first version of the test, with a margin of 200 ms,
     asserted that the run returned before the claimer got the lease. That
     assertion measured nothing: a stopped holder releases its lease and the claimer
     then takes it, so "returned before claimed" holds by construction. The overlap

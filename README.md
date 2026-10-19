@@ -152,12 +152,16 @@ key is for. `RunBusy.mayHavePartlyRun` says which of the two situations a busy r
 A node is stopped only where it yields. CPU-bound work in a node must yield between steps (`ZIO.yieldNow`)
 or, inside `ZIO.attemptBlockingInterrupt`, check `Thread.interrupted`: a bare busy loop there ignores the
 interrupt. A node that does neither runs to its end, past the lease and any takeover, whatever the
-heartbeat does. A node that does yield is still stopped late when every core is busy, so keep `margin`
-above your longest gap between yield points plus the scheduling delay you expect at your worst load.
-Measured on a 4-core laptop with every core busy, a 1.2 s lease and a 0.4 s margin: a node of 2 s of
-unyielding CPU overlapped a takeover by about 800 ms; a node yielding every 50 ms was interrupted 107 to
-568 ms after the heartbeat's deadline in 100 runs, and in one of them after the lease had expired.
-Nothing was measured at the defaults (30 s lease, 5 s margin); treat the rule, not the numbers, as the advice.
+heartbeat does. A node that does yield is stopped promptly only on an idle host: with every core busy it may not be
+stopped until it finishes. Measured with a 1.2 s lease and a 0.4 s margin: on a 4-core laptop with every core busy,
+a node yielding every 50 ms was interrupted 107 to 568 ms after the heartbeat's deadline in 100 runs, and in one of
+them after the lease had expired. On GitHub-hosted runners (JDK 17 and 21, ten runs each, run ids in `CLAUDE.md`) the
+same node was interrupted before the lease expired in 2 of 10 runs on JDK 17 and 1 of 10 on JDK 21, and in 7 of 10 on
+each only when its 2 s of work ended, which is the non-yielding case: the holder ran about 800 ms past the takeover.
+A node of 2 s of unyielding CPU overlapped a takeover by about 800 ms on the laptop. Keep `margin` above your longest
+gap between yield points plus the scheduling delay you expect at your worst load, and do not assume a yielding node is
+stopped before expiry on a loaded host. Nothing was measured at the defaults (30 s lease, 5 s margin); treat the rule,
+not the numbers, as the advice.
 
 ## Known limits
 
