@@ -13,7 +13,10 @@ import zio.*
  * returns no error at all, cannot stop the interrupt from being sent. What is bounded is when the
  * interrupt is sent, not when the run stops: interruption waits for the node that is running, so
  * uninterruptible work (a JDBC commit already in flight, a blocking call) runs on to its end and
- * extends the overlap by that long. The fence also needs its fiber to be scheduled.
+ * extends the overlap by that long. The fence also needs its fiber to be scheduled, and the fiber
+ * that acts on its signal is woken from outside ZIO's scheduler: on a saturated default executor
+ * that wake-up waited up to seconds on hosted runners (CLAUDE.md, CI paragraph). A run reported as
+ * `Unconfirmed` may therefore have started a node after the lease expired.
  *
  * Assumes the holder's monotonic clock and the store's clock tick at the same rate. On Linux
  * `nanoTime` may not count a host suspend, so after one the holder cannot see the gap, and only its

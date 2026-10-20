@@ -558,7 +558,36 @@ to 1091 ms, median 966), 40 of 40 under `--cpus=2` (932 to 994 ms) and 40 of 40 
 1003 ms; the non-yielding node ran on once). On the laptop, 100 of 100 passed at `-XX:ActiveProcessorCount=2` and 40 of 40
 with three external CPU hogs added. So CPU count, a CFS quota and core pinning did not reproduce the hosted behaviour; the
 hypothesis that a CPU quota explains it is not supported by this evidence, and it is not refuted either (the hosted runner's
-own virtualisation was not reproduced). Only a trace from a hosted run can show where the stop is delayed. On a hosted CI runner with fewer cores a red
+own virtualisation was not reproduced). Only a trace from a hosted run can show where the stop is delayed.
+That trace was taken: a diagnostic branch (since deleted) printed offsets from the claim, thread names and fixed labels for the
+three links of the stop, in ten dispatched runs (39340788089, 39341164953, 39341589178, 39341962750, 39342311779, 39342659244,
+39342954705, 39343298658, 39343719621, 39344127575): 19 job attempts, since the JDK 21 job of 39341962750 failed in `lint`, and 38
+test rows. In every row the fence ticked 0 to 9 ms after the claim, fired at 800 to 803 ms on the dedicated `cairn-heartbeat`
+thread, and completed the signal within 0 to 2 ms. The late link is the fiber that acts on the signal (`RACE-SIDE-RESUMED`, on a
+`ZScheduler-Worker`): 101 to 1205 ms after the signal for the yielding node (JDK 17: 451, 553, 656, 855, 909 and five of 1201 to
+1205; JDK 21: 101, 164, 204, 361, 952, 1005 and three of 1203 to 1204) and 1200 to 1208 ms for the non-yielding node (all 19). The
+node's own interrupt followed the resume by 1 to 7 ms (non-yielding, already finished) or 3 to 159 ms (yielding, about one slice).
+So the delay is in waking a fiber on the default executor, not in the fence, the signal or the node's interruption. The yielding
+test failed in 2 of 10 JDK 17 attempts and 0 of 9 on JDK 21 (an observation, not a rate): 39342659244 (`interrupted = None,
+afterRan = 0`) and 39343719621 (`interrupted = None, afterRan = 1, Left(Unconfirmed)`).
+Mechanism, read from the bytecode of ZIO 2.1.26's `ZScheduler` worker loop (`ZScheduler$$anon$3`: `(opCount & 63) == 0` polls the
+global queue first, otherwise the local queue first and the global queue only when the local one is empty) and measured on the
+laptop: a fiber woken from outside the pool (a promise completed by the heartbeat thread) is queued globally and waits for a
+worker's 64th loop iteration. With burners that yield, an iteration is one CPU slice, so the wait is up to 64 times the slice, per
+worker. At 2 processors, 6 yielding burners, lease 1.2 s, margin 0.4 s, 8 trials per run: 5 ms slices, every trial interrupted at
+817 to 1113 ms (3 runs, passed); 20 ms slices, up to 2049 ms (delay about 1250 ms against 64 x 20 = 1280; 2 runs, failed); 50 ms
+slices, up to 2504 ms (3 runs, failed). My prediction before those runs, 64 x slice divided by the worker count, was wrong by that
+factor. The rule that follows: the margin must exceed 64 times the longest CPU slice between yield points of any node, plus the
+scheduling delay. At the default 5 s margin a 50 ms slice (3.2 s) fits; the 0.4 s margin `SaturationSpec` uses does not. This is a
+reading of one ZIO version's bytecode plus laptop measurements, not a measured property of the hosted runners.
+`Unconfirmed` does not mean no node ran after the lease expired. In run 39343719621 the run ended as `Left(Unconfirmed)` with
+`afterRan = 1`: the stop was delivered when the burners ended and the next node had already started. A node can execute, and
+bill, and act on the world, after the lease has expired and a takeover is possible, while the run reports a stop. Write-once
+commits keep the stored state consistent; they do not prevent the second execution of a side effect. The idempotency key is the
+only mitigation.
+Rerun policy: a job that fails in `lint` with `scalafmt: failed to download .scalafmt.conf` (run 39341962750, JDK 21) is the
+network fetching scalafmt-core; re-run that job once. A failing test is read first (name, assertion, timeline) and recorded here
+before any re-run, and a re-run that passes is not a fix. On a hosted CI runner with fewer cores a red
 result from it may be the test and not a defect: read the first runs before calling one real. If it is ever tagged out
 of `testFast`, `testFast` no longer covers the saturation limit and this paragraph must say so.
 The example shows that the mechanisms work together, not provider fidelity: its spend follows from token counts
@@ -1571,10 +1600,10 @@ Recorded at the code that would change, not just here.
     own thread): a healthy run completes and the claimer never gets the lease; with
     the beat and fence back on the default executor the same test fails (3 runs
     clean with the executor, the mutation caught; moving only the beat back is also
-    caught). The beat's placement is demonstrated, the fence's is not: moving only the
-    fence back, in the hung tests, fails nothing. A variant that also ran the race on
-    the heartbeat executor was built and removed, because moving it back failed
-    nothing either. The failing assertion with the beat and fence on the default
+    caught). The beat's placement is demonstrated by that test. The fence's and the race's are not:
+    moving only the fence back, and a variant that also ran the race on the heartbeat executor, failed
+    nothing, but those tests ran on a laptop where the wake-up delay described in the CI paragraph does not
+    occur, so that result says nothing about their placement (corrected 2026-10-20). The failing assertion with the beat and fence on the default
     executor is the healthy run's result, `Left(StoreFailed(LeaseLost(Unconfirmed)))`
     instead of `Right`; the claimer did not need to take the lease for it to fail.
     Two threads serve every leased run in the JVM, on the assumption that a tick is a

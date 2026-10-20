@@ -158,9 +158,13 @@ a node yielding every 50 ms was interrupted 107 to 568 ms after the heartbeat's 
 them after the lease had expired. On GitHub-hosted runners (JDK 17 and 21, ten runs each, run ids in `CLAUDE.md`) the
 same node was interrupted before the lease expired in 2 of 10 runs on JDK 17 and 1 of 10 on JDK 21, and in 7 of 10 on
 each only when its 2 s of work ended, which is the non-yielding case: the holder ran about 800 ms past the takeover.
-A node of 2 s of unyielding CPU overlapped a takeover by about 800 ms on the laptop. Keep `margin` above your longest
-gap between yield points plus the scheduling delay you expect at your worst load, and do not assume a yielding node is
-stopped before expiry on a loaded host. Nothing was measured at the defaults (30 s lease, 5 s margin); treat the rule,
+A node of 2 s of unyielding CPU overlapped a takeover by about 800 ms on the laptop. The cause, traced on the hosted runners:
+the fence fires on time, but the fiber that acts on its signal is woken from outside ZIO's scheduler and, with the default
+executor saturated, waits behind the work (read from ZIO 2.1.26's scheduler and measured on a laptop: up to 64 times your
+longest CPU slice between yield points). Keep `margin` above 64 times that slice plus the scheduling delay you expect at your
+worst load, and do not assume a yielding node is stopped before expiry on a loaded host. A run reported as `Unconfirmed` may
+have started its next node after the lease expired; the idempotency key is the only protection against doing that node's side
+effect twice. Nothing was measured at the defaults (30 s lease, 5 s margin); treat the rule,
 not the numbers, as the advice.
 
 ## Known limits

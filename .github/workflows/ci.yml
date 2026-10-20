@@ -49,7 +49,9 @@ jobs:
       # installs the sbt runner script; the build's own sbt version (2.0.9) comes from
       # project/build.properties, confirmed by "welcome to sbt 2.0.9" in the first run's log
       - uses: sbt/setup-sbt@ecad189dd245444b9ae0a0cd5922fd938b88906f # v1.5.12
-      # lint on one JDK only, deliberately: formatting and scalafix do not depend on the JDK
+      # lint on one JDK only, deliberately: formatting and scalafix do not depend on the JDK.
+      # it fetches scalafmt-core at run time; "scalafmt: failed to download .scalafmt.conf" is the network,
+      # re-run the job once (rerun policy in CLAUDE.md, CI paragraph)
       - name: lint
         if: matrix.java == 21
         run: sbt lint
