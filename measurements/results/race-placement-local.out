@@ -1,0 +1,10 @@
+round1 control (variant=control) Some(1070), Some(1356), Some(1713), Some(1258), Some(1765), Some(1954), Some(1555), Some(1753) | 0 tests passed. 1 tests failed. 0 tests ignored.
+round1 A (variant=A) Some(1046), Some(3012), Some(954), Some(1103), Some(954), Some(3005), Some(2656), Some(903) | 0 tests passed. 1 tests failed. 0 tests ignored.
+round1 B (variant=B) None, None, None, None, None, None, None, None | 0 tests passed. 1 tests failed. 0 tests ignored.
+round2 control (variant=control) Some(1066), Some(1307), Some(1454), Some(1955), Some(1654), Some(1003), Some(2657), Some(1904) | 0 tests passed. 1 tests failed. 0 tests ignored.
+round2 A (variant=A) Some(1004), Some(1157), Some(906), Some(2357), Some(1967), Some(1805), Some(1704), Some(1803) | 0 tests passed. 1 tests failed. 0 tests ignored.
+round2 B (variant=B) None, None, None, None, None, None, None, None | 0 tests passed. 1 tests failed. 0 tests ignored.
+round3 control (variant=control) Some(1056), Some(1207), Some(1805), Some(1754), Some(1804), Some(1714), Some(954), Some(2304) | 0 tests passed. 1 tests failed. 0 tests ignored.
+round3 A (variant=A) Some(1051), Some(1007), Some(1907), Some(1755), Some(1954), Some(1303), Some(1854), Some(1854) | 0 tests passed. 1 tests failed. 0 tests ignored.
+round3 B (variant=B) None, None, None, None, None, None, Some(3007), None | 0 tests passed. 1 tests failed. 0 tests ignored.
+done

@@ -585,6 +585,15 @@ reading of one ZIO version's bytecode plus laptop measurements, not a measured p
 bill, and act on the world, after the lease has expired and a takeover is possible, while the run reports a stop. Write-once
 commits keep the stored state consistent; they do not prevent the second execution of a side effect. The idempotency key is the
 only mitigation.
+Race placement, tried on 2026-10-20 (30 dispatches on a branch since deleted, run ids and the table in
+`measurements/results/race-placement-runs.txt` and `measurements/race-placement-predictions.md`): variant A (the race's waiting
+side on the heartbeat executor) and variant B (a watcher on the heartbeat executor interrupts the body directly) both wake the
+race side at once, and neither stops the node sooner. A's yielding node was interrupted at 961 to 2023 ms on JDK 17 and 1408 to
+2008 on JDK 21 (control: 959 to 2014 and 1004 to 2009); B's was never interrupted in 10 of 20 attempts (control: 1 of 20). A new
+test, `OversubscribedFenceSpec` (8 trials of a leased run with 3 x cores yielding burners of 50 ms, each required to be
+interrupted before the lease expires; kept in `measurements/`, not in the build), failed in 60 of 60 hosted job attempts for all
+three variants, and in 13 of 13 local runs on the unmodified guard. The wake-up delay is therefore not removed by moving the
+fence's signal or the race; see the mechanism above. Not in the suite because it would be red.
 Rerun policy: a job that fails in `lint` with `scalafmt: failed to download .scalafmt.conf` (run 39341962750, JDK 21) is the
 network fetching scalafmt-core; re-run that job once. A failing test is read first (name, assertion, timeline) and recorded here
 before any re-run, and a re-run that passes is not a fix. On a hosted CI runner with fewer cores a red
@@ -1603,7 +1612,9 @@ Recorded at the code that would change, not just here.
     caught). The beat's placement is demonstrated by that test. The fence's and the race's are not:
     moving only the fence back, and a variant that also ran the race on the heartbeat executor, failed
     nothing, but those tests ran on a laptop where the wake-up delay described in the CI paragraph does not
-    occur, so that result says nothing about their placement (corrected 2026-10-20). The failing assertion with the beat and fence on the default
+    occur, so that result says nothing about their placement (corrected 2026-10-20). Tested on hosted runners since: moving the
+    race's waiting side to the heartbeat executor wakes it at once (0 to 1 ms after the signal in 19 of 20 attempts, against 5 to
+    1209 ms for the control) and the node is still stopped late (CI paragraph, race-placement series). The failing assertion with the beat and fence on the default
     executor is the healthy run's result, `Left(StoreFailed(LeaseLost(Unconfirmed)))`
     instead of `Right`; the claimer did not need to take the lease for it to fail.
     Two threads serve every leased run in the JVM, on the assumption that a tick is a

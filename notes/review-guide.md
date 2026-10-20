@@ -107,7 +107,8 @@ A claim with no spec named is checked by nothing, and is marked so.
   never taking effect before the next node (run 39144368230, `afterRan = 1`); and the yielding test on JDK 21 with the
   stop taking effect only after the node ended (run 39174303938, `afterRan = 0`, `interrupted = None`). The last two are
   traced (CLAUDE.md, CI paragraph: the fence and signal are prompt, the fiber that acts on the signal is woken late by the
-  scheduler) and the test is unchanged. The stronger finding is the distribution: on hosted runners a node that yields
+  scheduler) and the test is unchanged. Two placement variants (race side, direct interrupt on the heartbeat executor) were
+  tried in 30 hosted runs: neither stops the node sooner (`measurements/race-placement-predictions.md`). The stronger finding is the distribution: on hosted runners a node that yields
   was interrupted only when its work ended in 7 of 10 runs on each JDK, so "yielding" there behaves almost like
   "non-yielding". Not reproduced in a Linux container with a CPU quota or pinned cores (120 of 120 passed) or on the laptop at
   2 processors, loaded or not (140 of 140): see `CLAUDE.md` for the configurations and the image digest. The fence itself is held by the yielding test and `LeaseRunSpec`; the non-yielding test would not notice

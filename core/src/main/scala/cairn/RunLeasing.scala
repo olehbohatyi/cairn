@@ -17,17 +17,18 @@ private[cairn] object RunLeasing:
    * from ZIO's default executor, which a node that does CPU work without yielding can occupy
    * entirely. Without this the renewals are queued behind that work and a healthy run is stopped as
    * an `Unconfirmed` loss (`SaturationSpec`, first test, fails without it). The beat's placement is
-   * demonstrated. The fence's and the race's are not: moving them back failed nothing, but those
-   * tests ran on a laptop where the wake-up delay below does not occur, so that result says nothing
-   * about them. The fence and its signal are prompt on these threads (hosted trace: fired at 800 to
-   * 803 ms, signal complete within 2 ms); the fiber that acts on the signal is woken from outside
-   * ZIO's scheduler and, with a saturated default executor, waited up to seconds (CLAUDE.md, CI
-   * paragraph), so what this guarantees is a signal at `lease - margin`, not a stop then. It does
-   * not make a node stop: the body is interrupted at its next yield point, so CPU work that never
-   * yields runs to its end and past a takeover (`SaturationSpec`, last test, measures how far). Two
-   * threads are shared by every leased run in the JVM, on the assumption that a tick is a clock
-   * read and a call into the store, and that a JDBC store makes that call on the blocking pool; a
-   * store whose calls block the calling thread would need more.
+   * demonstrated. The fence's is not: moving it back failed nothing, but that test ran on a laptop
+   * where the wake-up delay below does not occur. The race's was tried on hosted runners (waiting
+   * side on this executor): it wakes at once and the node is still stopped late. The fence and its
+   * signal are prompt on these threads (hosted trace: fired at 800 to 803 ms, signal complete
+   * within 2 ms); the fiber that acts on the signal is woken from outside ZIO's scheduler and, with
+   * a saturated default executor, waited up to seconds (CLAUDE.md, CI paragraph), so what this
+   * guarantees is a signal at `lease - margin`, not a stop then. It does not make a node stop: the
+   * body is interrupted at its next yield point, so CPU work that never yields runs to its end and
+   * past a takeover (`SaturationSpec`, last test, measures how far). Two threads are shared by
+   * every leased run in the JVM, on the assumption that a tick is a clock read and a call into the
+   * store, and that a JDBC store makes that call on the blocking pool; a store whose calls block
+   * the calling thread would need more.
    */
   private lazy val heartbeatExecutor: Executor =
     Executor.fromJavaExecutor(

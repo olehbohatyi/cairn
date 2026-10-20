@@ -1,0 +1,117 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index e20f47e..6ea4250 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -16,6 +16,10 @@ on:
+         description: "Also run testAll (needs Docker, which ubuntu runners have)"
+         type: boolean
+         default: false
++      variant:
++        description: "DIAGNOSTIC branch only: control, A or B"
++        type: string
++        default: control
+ 
+ permissions:
+   contents: read
+@@ -34,6 +38,8 @@ jobs:
+     # the first run took 2m35s (JDK 17) and 3m10s (JDK 21) with cold caches; 20 leaves a wide margin
+     # and stops a hang (this project has had a 48 minute one) long before it costs much
+     timeout-minutes: 20
++    env:
++      CAIRN_DIAG_VARIANT: ${{ inputs.variant }}
+     strategy:
+       fail-fast: false
+       matrix:
+diff --git a/core/src/main/scala/cairn/RunLeasing.scala b/core/src/main/scala/cairn/RunLeasing.scala
+index 0f49d32..e25cac7 100644
+--- a/core/src/main/scala/cairn/RunLeasing.scala
++++ b/core/src/main/scala/cairn/RunLeasing.scala
+@@ -62,9 +62,42 @@ private[cairn] object RunLeasing:
+       ZIO.acquireReleaseWith(acquire(graph, runId))(relinquish(runId)) {
+         case Left(Claim.Busy(holder, expiresAt)) =>
+           ZIO.fail(GraphError.RunBusy(runId, holder, expiresAt, mayHavePartlyRun = false))
+-        case Right(held) => body.raceFirst(held.beat.failed)
++        case Right(held) =>
++          diagVariant match
++            case "A" => body.raceFirst(ZIO.onExecutor(heartbeatExecutor)(held.beat.failed))
++            case "B" => raceDirect(body, held)
++            case _ => body.raceFirst(held.beat.failed)
+       }
+ 
++  // DIAGNOSTIC (branch diag/race-placement only): control = unchanged, A = the waiting side of the race on the
++  // heartbeat executor, B = the heartbeat side interrupts the body fiber itself
++  private val diagVariant: String =
++    sys.props
++      .get("cairn.diag.variant")
++      .orElse(sys.env.get("CAIRN_DIAG_VARIANT"))
++      .filter(_.nonEmpty)
++      .getOrElse("control")
++
++  private def raceDirect[R, E, A](
++      body: ZIO[R, GraphError[E], A],
++      held: Held
++  ): ZIO[R, GraphError[E], A] =
++    ZIO.uninterruptibleMask { restore =>
++      for
++        outcome <- Promise.make[GraphError[E], A]
++        bodyFiber <- restore(body).intoPromise(outcome).fork
++        watcher <- ZIO
++          .onExecutor(heartbeatExecutor)(
++            ZIO.interruptible(
++              held.beat.failed.catchAll(e => outcome.fail(e) *> bodyFiber.interrupt.unit)
++            )
++          )
++          .forkDaemon
++        result <- restore(outcome.await).onInterrupt(bodyFiber.interrupt *> watcher.interrupt)
++        _ <- watcher.interrupt
++      yield result
++    }
++
+   private def acquire(
+       graph: Node[?, ?, ?, ?],
+       runId: RunId
+@@ -169,6 +202,14 @@ private[cairn] object RunLeasing:
+         claimedSentAt: Long
+     ): UIO[Heartbeat] =
+       for
++        // DIAGNOSTIC: offsets in ms from the claim being sent, thread names, fixed labels
++        trace = (m: String) =>
++          ZIO.succeed(
++            java.lang.System.err.println(
++              s"TRACE +${(java.lang.System.nanoTime() - claimedSentAt) / 1000000L}ms [${Thread.currentThread.getName}] $m"
++            )
++          )
++        _ <- trace(s"HB-START variant=$diagVariant")
+         signal <- Promise.make[Nothing, GraphError[Nothing]]
+         confirmed <- Ref.make(claimedSentAt)
+         inFlight <- Ref.make(false)
+@@ -176,7 +217,11 @@ private[cairn] object RunLeasing:
+         // consecutive store errors. An error counts; a confirmed renewal resets the count; a renewal
+         // that gets no answer in time neither counts nor resets, so error, timeout, error is two.
+         failures <- Ref.make(0)
+-        fire = (error: GraphError[Nothing]) => signal.succeed(error).unit
++        fire = (error: GraphError[Nothing]) =>
++          trace(s"FIRE $error") *> signal
++            .succeed(error)
++            .flatMap(b => trace(s"SIGNAL-DONE first=$b"))
++            .unit
+ 
+         confirmAt = (sent: Long) => confirmed.update(last => math.max(last, sent))
+ 
+@@ -221,6 +266,7 @@ private[cairn] object RunLeasing:
+           last <- confirmed.get
+           now <- Clock.nanoTime
+           remaining = last + deadline - now
++          _ <- trace(s"FENCE-TICK remaining=${remaining / 1000000L}ms")
+           _ <-
+             if remaining <= 0 then
+               fire(
+@@ -237,7 +283,7 @@ private[cairn] object RunLeasing:
+         beatFiber <- ZIO.onExecutor(heartbeatExecutor)(ZIO.interruptible(beat)).forkDaemon
+         fenceFiber <- ZIO.onExecutor(heartbeatExecutor)(ZIO.interruptible(fence)).forkDaemon
+       yield new Heartbeat(
+-        signal.await.flatMap(ZIO.fail(_)),
++        signal.await.flatMap(e => trace("RACE-SIDE-RESUMED") *> ZIO.fail(e)),
+         beatFiber.interrupt *> fenceFiber.interrupt *>
+           outstanding.get.flatMap(_.fold(ZIO.unit)(_.interruptFork.unit))
+       )
