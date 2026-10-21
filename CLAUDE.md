@@ -1742,6 +1742,19 @@ Recorded at the code that would change, not just here.
     `39622402866` took 2 m 25 s against 3 m 56 s to 4 m 40 s before, but only storePostgres (229 tests, 1 m 7 s) and the examples
     (18 tests, 11.9 s; kill gap 2806 ms, pending-kill resume 38 ms) executed, so it says nothing about the cost of running the
     forked groups one at a time.
+    Fresh hosted runs, 2026-10-21 (`workflow_dispatch` with `fresh=true`, which turns off `setup-sbt`'s `disk-cache` input so every
+    test executes; verified by real counts per module in the log, not `Passed: Total 0`): five runs at `bfaf6fa`, `39625572984`,
+    `39626109459`, `39627058906`, `39627702076`, `39628578080`, ten job attempts, all green, no failing test and no `LeaseRunSpec`
+    timeout. storeMemory group time per attempt, JDK 17: 11.8, 12.3, 15.5, 14.6, 14.7 s (saturation group 8.0 to 11.6 s, the rest
+    2.7 to 4.3 s); JDK 21: 14.0, 14.0, 13.7, 12.7, 12.8 s (saturation 9.0 to 10.9 s, the rest 3.2 to 3.7 s); against about 9 s
+    before the seam and 19 to 23 s with it. With the push run at `3f31322` (two executing attempts, also green), that is 12 executing
+    attempts after the change with no failure, against 1 failed in 4 executing attempts on the regressed commit; 0 of 12 against
+    1 of 4 is not a significant difference (one-sided exact p of 0.25), so this shows the timeouts did not recur in 12 attempts and
+    does not show they are gone. A fresh `all` run, `39629113385` (testAll job 4 m 43 s, against 3 m 56 s, 4 m 05 s and
+    4 m 40 s before the global `Tags.limit`): everything executed (storePostgres 229 tests in 1 m 19 s, storeMemory 142 + 4, examples
+    21; kill gap 2701 ms, pending-kill resume 48 ms). That is the longest of four samples, 3 s above the previous longest, so the
+    global restriction is not shown to cost much and is left global; one sample cannot rule out a few tens of seconds. A manual run
+    on an unchanged commit executes no passing test unless `fresh=true` is set.
   - The lease floor, a stopgap. `RunLease.of` refuses a lease under
     `RunLease.MinLease` (3 s) unless `allowShortLease = true`. Basis
     (`measurements/results/noise-and-decomposition.txt`, 300 samples per line,
