@@ -21,6 +21,10 @@ on:
         description: "Also run testAll (needs Docker, which ubuntu runners have)"
         type: boolean
         default: false
+      fresh:
+        description: "Skip the sbt 2 disk cache so every test executes (a cached pass is not re-run); for timing checks"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -53,7 +57,11 @@ jobs:
           cache: sbt
       # installs the sbt runner script; the build's own sbt version (2.0.9) comes from
       # project/build.properties, confirmed by "welcome to sbt 2.0.9" in the first run's log
+      # disk-cache is setup-sbt's switch for sbt 2's disk cache (restore and save); a push or pull request leaves
+      # `inputs` empty, so it stays on. Only a manual run with fresh=true turns it off, and then every test executes.
       - uses: sbt/setup-sbt@ecad189dd245444b9ae0a0cd5922fd938b88906f # v1.5.12
+        with:
+          disk-cache: ${{ inputs.fresh != true }}
       # lint on one JDK only, deliberately: formatting and scalafix do not depend on the JDK.
       # it fetches scalafmt-core at run time; "scalafmt: failed to download .scalafmt.conf" is the network,
       # re-run the job once (rerun policy in CLAUDE.md, CI paragraph)
@@ -77,6 +85,10 @@ jobs:
           distribution: temurin
           java-version: 21
           cache: sbt
+      # disk-cache is setup-sbt's switch for sbt 2's disk cache (restore and save); a push or pull request leaves
+      # `inputs` empty, so it stays on. Only a manual run with fresh=true turns it off, and then every test executes.
       - uses: sbt/setup-sbt@ecad189dd245444b9ae0a0cd5922fd938b88906f # v1.5.12
+        with:
+          disk-cache: ${{ inputs.fresh != true }}
       - name: testAll
         run: sbt testAll
