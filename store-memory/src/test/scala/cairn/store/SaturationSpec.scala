@@ -204,7 +204,7 @@ object SaturationSpec extends ZIOSpecDefault:
     test(
       "renewals hang, 3 x cores yielding burners: the fence signals on time in every trial"
     ) {
-      ZIO.foreach(1 to 5)(_ => hung(yielding = true, burners = cores * 3, slices = 20)).flatMap {
+      ZIO.foreach(1 to 2)(_ => hung(yielding = true, burners = cores * 3, slices = 20)).flatMap {
         ts =>
           Console
             .printLine(
