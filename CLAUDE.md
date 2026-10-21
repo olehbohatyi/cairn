@@ -1731,6 +1731,17 @@ Recorded at the code that would change, not just here.
     0 of 10, against a baseline of 1 failure in 6, and those samples cannot tell them apart or tell either from no effect. Untested
     until the hosted runs: the timing on hosted runners, where the `LeaseRunSpec` timeouts came from a group time near 20 s;
     the hosted storeMemory group times are to be read against about 9 s before the seam and 19 to 23 s with it.
+    Hosted so far, one executing run: the push run `39614632507` (3f31322) passed on both JDKs; storeMemory took 14.9 s on JDK 17
+    (saturation group 10.8 s, the rest 4.1 s) and 13.7 s on JDK 21 (9.8 s and 3.9 s); the oversubscribed test's two trials fired at
+    800 ms, with the nodes interrupted at 1959 to 2757 ms (JDK 17) and 908 to 2860 ms (JDK 21). The five manual runs after it
+    (`39615295220`, `39617597950`, `39618066126`, `39618380095`, `39618611205`) were green on both JDKs and executed none of the
+    storeMemory tests: sbt's disk cache returned the push run's passing results (`Passed: Total 0`, only the 3 `ClaimsExampleSpec`
+    tests ran). The cache entries are immutable per key, the key hashes the build files, so after a build change the first run
+    executes and saves, and later runs on identical inputs reuse it (`gh cache list`: the new `diskcache` keys were created by the
+    push run). A green manual re-run on an unchanged commit therefore proves nothing about a timing test. The `all` run
+    `39622402866` took 2 m 25 s against 3 m 56 s to 4 m 40 s before, but only storePostgres (229 tests, 1 m 7 s) and the examples
+    (18 tests, 11.9 s; kill gap 2806 ms, pending-kill resume 38 ms) executed, so it says nothing about the cost of running the
+    forked groups one at a time.
   - The lease floor, a stopgap. `RunLease.of` refuses a lease under
     `RunLease.MinLease` (3 s) unless `allowShortLease = true`. Basis
     (`measurements/results/noise-and-decomposition.txt`, 300 samples per line,
