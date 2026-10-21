@@ -1720,13 +1720,17 @@ Recorded at the code that would change, not just here.
     two rates do not rank the commits. What `testFast` runs: a `;`-separated alias, so modules run one after another; only the specs
     inside one module's JVM overlap, and `Test / parallelExecution` (true here) does not control zio-test's own concurrency.
     `SaturationSpec` has `TestAspect.sequential`, so its four tests, the oversubscribed one included, do not overlap each other.
-    The fix is in `build.sbt`: `SaturationSpec` is a forked test group of its own and `Global / concurrentRestrictions +=
+    The change is in `build.sbt`: `SaturationSpec` is a forked test group of its own and `Global / concurrentRestrictions +=
     Tags.limit(Tags.ForkedTestGroup, 1)` runs forked groups one at a time (the groups ran in both orders). The `testFast` alias and
     `ci.yml` are unchanged. Side effect, not measured: that restriction is global, so the forked test groups of different modules no
     longer run concurrently in `testAll` either, which lengthens its wall time. Measured on the laptop at 2 processors, full
     storeMemory group: with the grouping, 0 of 10 runs failed, 14 to 19 s in total (saturation group 10.8 to 15 s, the rest 3.2 to
     3.9 s); with the oversubscribed test then cut to 2 trials, 0 of 10, 10 to 14 s (saturation 7.8 to 9.4 s). Ten clean runs bound
-    the failure rate at about 30% (rule of three), so that is an observation; hosted runs are the real check.
+    the failure rate at about 30% (rule of three): 0 of 10 is an observation, not a fix, and nothing here is called fixed until
+    the hosted runs are in. Which of the two changes removed the timeouts is not established: each was measured on its own,
+    0 of 10, against a baseline of 1 failure in 6, and those samples cannot tell them apart or tell either from no effect. Untested
+    until the hosted runs: the timing on hosted runners, where the `LeaseRunSpec` timeouts came from a group time near 20 s;
+    the hosted storeMemory group times are to be read against about 9 s before the seam and 19 to 23 s with it.
   - The lease floor, a stopgap. `RunLease.of` refuses a lease under
     `RunLease.MinLease` (3 s) unless `allowShortLease = true`. Basis
     (`measurements/results/noise-and-decomposition.txt`, 300 samples per line,
