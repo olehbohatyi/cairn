@@ -175,6 +175,8 @@ private[cairn] object RunLeasing:
         claimedSentAt: Long
     ): UIO[Heartbeat] =
       for
+        // captured once: the fence runs in a daemon fiber on another executor (see `LeaseProbe`)
+        probe <- LeaseProbe.ref.get
         signal <- Promise.make[Nothing, GraphError[Nothing]]
         confirmed <- Ref.make(claimedSentAt)
         inFlight <- Ref.make(false)
@@ -222,6 +224,15 @@ private[cairn] object RunLeasing:
         beat = ZIO.sleep(config.renewEvery) *>
           (attempt <&> ZIO.sleep(config.renewEvery)).forever
 
+        // after `fire` has returned, so a slow observer cannot delay the signal
+        observeFence = probe.fold(ZIO.unit)(observer =>
+          for
+            t <- Clock.nanoTime
+            done <- signal.isDone
+            _ <- observer(LeaseProbe.FenceFired(claimedSentAt, t, done))
+          yield ()
+        )
+
         deadline = config.lease.minus(config.margin).toNanos
         fence = (for
           last <- confirmed.get
@@ -234,7 +245,7 @@ private[cairn] object RunLeasing:
                   rootId,
                   StoreError.LeaseLost(runId, LeaseLossReason.Unconfirmed)
                 )
-              ) *> ZIO.never
+              ) *> observeFence *> ZIO.never
             else ZIO.sleep(Duration.fromNanos(remaining))
         yield ()).forever
 
