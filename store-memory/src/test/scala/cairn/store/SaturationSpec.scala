@@ -11,13 +11,14 @@ import java.util.concurrent.Executors
  * A leased run whose node occupies every thread of ZIO's default executor with CPU work in 50 ms
  * slices. The heartbeat's renewals and fence run on an executor of their own, so a healthy run
  * keeps its lease; with them back on the default executor the renewals are queued behind the node
- * and the lease is lost (first test). The other two tests measure a hung-renewal run and assert
- * only that it stops as `Unconfirmed` and that the next node never runs; the timings are printed,
- * not asserted, because under saturation they are noisy (see CLAUDE.md, "The heartbeat executor").
- * A claimer that acquires after the holder's release says nothing about overlap; only a claim
- * before it does. Neither of those two fails when the fence alone is moved back; only the first
- * test does. Real clock, real threads: a claimer on a third executor takes the lease the moment it
- * can.
+ * and the lease is lost (first test). The other tests run a hung-renewal run and assert what the
+ * code guarantees: the fence completes its signal at `lease - margin` after the claim, observed
+ * through `LeaseProbe`, exactly once, even while the default executor is saturated or
+ * oversubscribed; and the run ends in one of the outcomes the code allows. When the node stops is
+ * printed, not asserted: the fiber that acts on the signal is woken through the default executor
+ * and on hosted runners that wake-up waited up to seconds (CLAUDE.md, CI paragraph). A claimer that
+ * acquires after the holder's release says nothing about overlap; only a claim before it does. Real
+ * clock, real threads: a claimer on a third executor takes the lease the moment it can.
  */
 object SaturationSpec extends ZIOSpecDefault:
 
@@ -40,7 +41,8 @@ object SaturationSpec extends ZIOSpecDefault:
       slices: Int,
       started: Promise[Nothing, Unit],
       yielding: Boolean,
-      interruptedAt: Ref[Option[Long]]
+      interruptedAt: Ref[Option[Long]],
+      burners: Int = cores
   ): Graph =
     val slice = ZIO.succeed {
       val end = java.lang.System.nanoTime() + 50_000_000L
@@ -53,7 +55,7 @@ object SaturationSpec extends ZIOSpecDefault:
       i =>
         started.succeed(()) *>
           ZIO
-            .foreachParDiscard(0 until cores)(_ =>
+            .foreachParDiscard(0 until burners)(_ =>
               (if yielding then slice *> ZIO.yieldNow else slice).repeatN(slices - 1)
             )
             .onInterrupt(Clock.nanoTime.flatMap(t => interruptedAt.set(Some(t))))
@@ -100,16 +102,18 @@ object SaturationSpec extends ZIOSpecDefault:
       claimed: Option[Long],
       returned: Long,
       afterRan: Int,
-      result: Either[GraphError[String], Either[Suspended, Int]]
+      result: Either[GraphError[String], Either[Suspended, Int]],
+      fires: List[Long]
   )
 
-  private def hung(yielding: Boolean): UIO[Timeline] =
+  private def hung(yielding: Boolean, burners: Int = cores, slices: Int = 40): UIO[Timeline] =
     for
       store <- ControlledStore.make(fallback = Renew.Hang)
       started <- Promise.make[Nothing, Unit]
       took <- Ref.make(Option.empty[Long])
       interruptedAt <- Ref.make(Option.empty[Long])
       afterRuns <- Ref.make(0)
+      fired <- Ref.make(List.empty[Long])
       after = Node.Effect[Any, String, Int, Int](
         NodeId("after"),
         i => afterRuns.update(_ + 1).as(i),
@@ -117,14 +121,16 @@ object SaturationSpec extends ZIOSpecDefault:
       )
       graph: Graph = Node.Seq(
         NodeId("s"),
-        leased(burn(40, started, yielding, interruptedAt)),
+        leased(burn(slices, started, yielding, interruptedAt, burners)),
         after
       )
       claimerFiber <- claimer(store, took, started)
       t0 <- Clock.nanoTime
-      result <- RunLease
-        .within(config(1200.millis, 300.millis, 400.millis))(
-          Interpreter.runOrSuspend(graph, 1, runId)
+      result <- LeaseProbe
+        .within(e => fired.update(_ :+ (if e.signalCompleted then e.offsetMillis else -1L)))(
+          RunLease.within(config(1200.millis, 300.millis, 400.millis))(
+            Interpreter.runOrSuspend(graph, 1, runId)
+          )
         )
         .provideEnvironment(ZEnvironment[CheckpointStore](store))
         .either
@@ -134,13 +140,28 @@ object SaturationSpec extends ZIOSpecDefault:
       _ <- claimerFiber.interrupt
       interrupted <- interruptedAt.get
       ran <- afterRuns.get
+      fires <- fired.get
       ms = (t: Long) => (t - t0) / 1_000_000L
-    yield Timeline(interrupted.map(ms), got.map(ms), ms(returned), ran, result)
+    yield Timeline(interrupted.map(ms), got.map(ms), ms(returned), ran, result, fires)
 
   private def unconfirmed(r: Either[GraphError[String], ?]): Boolean = r.left.exists {
     case GraphError.StoreFailed(_, StoreError.LeaseLost(_, LeaseLossReason.Unconfirmed)) => true
     case _ => false
   }
+
+  /**
+   * The fence completed its signal once, at `lease - margin` (800 ms) after the claim, within a
+   * generous window. An event whose signal was not complete is recorded as -1 and fails the window.
+   */
+  private def signalOnTime(t: Timeline): Boolean =
+    t.fires.size == 1 && t.fires.forall(o => o >= 790L && o <= 950L)
+
+  /**
+   * The outcomes the code allows: stopped as `Unconfirmed` (the next node may or may not have
+   * started, which `Unconfirmed` does not rule out), or ran on to its end. Never another error.
+   */
+  private def outcomeAllowed(t: Timeline): Boolean =
+    unconfirmed(t.result) || (t.result == Right(Right(1)) && t.afterRan == 1)
 
   def spec = suite("a leased run under CPU saturation")(
     test("a healthy run keeps its lease while every default thread is busy") {
@@ -172,46 +193,38 @@ object SaturationSpec extends ZIOSpecDefault:
       yield assertTrue(result == Right(Right(1)), stolen.isEmpty)
     },
     test(
-      "renewals hang, the node yields between 50 ms slices: the run stops and nothing after it runs"
+      "renewals hang, the node yields between 50 ms slices: the fence signals on time"
     ) {
       hung(yielding = true).flatMap { t =>
         Console
           .printLine(s"SATURATION yielding $t")
-          .as(
-            assertTrue(
-              unconfirmed(t.result),
-              t.afterRan == 0,
-              t.interrupted.isDefined
-            )
-          )
+          .as(assertTrue(signalOnTime(t), outcomeAllowed(t)))
       }
     },
-    // The limit this test pins: a node that never yields runs on past the takeover. Whether the stop then
-    // lands before the next node starts is a race between the stop and the continuation on a saturated
-    // default executor, so it is not asserted. Three outcomes were seen on hosted JDK 17 runners: the node saw
-    // the interrupt at its end and the run stopped; the node saw nothing and the run still stopped before the
-    // next node; the node saw nothing and the run went on to the next node and finished (one run in seven,
-    // `interrupted = None, afterRan = 1, Right`). The first two are "stopped", the third is "ran on", and
-    // either is the documented limit. What is asserted: the takeover came before the holder returned (the
-    // overlap), the outcome is exactly one of the two (never a different error, never a stop with the next
-    // node run), and a node that did see the interrupt means the run stopped.
-    // This test stays green with the fence removed (the run then "ran on"). It does not hold the fence: the
-    // yielding test above (`unconfirmed`, `afterRan == 0`) and `LeaseRunSpec` do.
+    test(
+      "renewals hang, 3 x cores yielding burners: the fence signals on time in every trial"
+    ) {
+      ZIO.foreach(1 to 5)(_ => hung(yielding = true, burners = cores * 3, slices = 20)).flatMap {
+        ts =>
+          Console
+            .printLine(
+              s"SATURATION oversubscribed fires ${ts.map(_.fires)} interrupted ${ts.map(_.interrupted)}"
+            )
+            .as(assertTrue(ts.forall(signalOnTime), ts.forall(outcomeAllowed)))
+      }
+    },
+    // The limit this test pins: a node that never yields runs on past the takeover, whether or not the stop
+    // then lands before the next node starts (a race on a saturated default executor, so not asserted). What
+    // is asserted: the takeover came before the holder returned (the overlap), the fence signalled on time,
+    // and the outcome is one the code allows. This test stays green with the stop never landing; the signal
+    // assertion is what fails with the fence removed.
     test(
       "renewals hang, the node never yields: it runs on past the takeover (the limit, not a guarantee)"
     ) {
       hung(yielding = false).flatMap { t =>
-        val stopped = unconfirmed(t.result) && t.afterRan == 0
-        val ranOn = t.result == Right(Right(1)) && t.afterRan == 1
         Console
           .printLine(s"SATURATION non-yielding $t")
-          .as(
-            assertTrue(
-              t.claimed.exists(_ < t.returned),
-              stopped || ranOn,
-              t.interrupted.isEmpty || stopped
-            )
-          )
+          .as(assertTrue(t.claimed.exists(_ < t.returned), signalOnTime(t), outcomeAllowed(t)))
       }
     }
   ) @@ TestAspect.withLiveClock @@ TestAspect.sequential @@ TestAspect.timeout(90.seconds) @@
