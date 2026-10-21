@@ -59,13 +59,26 @@ lazy val llm = project
     libraryDependencies ++= Dependencies.llm
   )
 
+// zio-test runs the specs of one module concurrently in a single JVM, and SaturationSpec occupies the
+// default executor on purpose, so beside it the other specs starve (their 20 s timeouts, CLAUDE.md, CI
+// paragraph). It gets a forked JVM of its own, and forked groups run one at a time.
+lazy val saturationSpecs = Set("cairn.store.SaturationSpec")
+
 lazy val storeMemory = project
   .in(file("store-memory"))
   .dependsOn(core)
   .settings(commonSettings)
   .settings(
     name := "cairn-store-memory",
-    libraryDependencies ++= Dependencies.storeMemory
+    libraryDependencies ++= Dependencies.storeMemory,
+    Test / testGrouping := Def.uncached {
+      val fork = (Test / forkOptions).value
+      val (saturation, rest) = (Test / definedTests).value.partition(t => saturationSpecs(t.name))
+      Seq(
+        Tests.Group("saturation", saturation, Tests.SubProcess(fork)),
+        Tests.Group("rest", rest, Tests.SubProcess(fork))
+      )
+    }
   )
 
 lazy val storePostgres = project
@@ -120,6 +133,8 @@ lazy val docs = project
 
 // See CLAUDE.md "Commands". testAll needs Docker (store-postgres's
 // testcontainers specs); testFast is offline and skips that module.
+Global / concurrentRestrictions += Tags.limit(Tags.ForkedTestGroup, 1)
+
 addCommandAlias("lint", ";scalafmtCheckAll;scalafixAll --check")
 addCommandAlias("testAll", ";test")
 addCommandAlias(
