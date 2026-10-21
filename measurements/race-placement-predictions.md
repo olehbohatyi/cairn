@@ -58,14 +58,16 @@ predicted none. (2) A: the prediction that its resume delays would match the con
 (0 to 1 ms in 19 of 20 attempts, against 5 to 1209 for the control). The second part, the test failing 9 of 10 or more, was met
 (10 of 10 per JDK). (3) B: met. Its node interrupt is no better than the control's and `interrupted = None` is more common (10
 of 20 against 1 of 20). (4) No variant met the criterion (8 of 10 yielding rows interrupted before 1200 ms and the test passing
-in 8 of 10): met as predicted. Nothing improved end to end: A and B fix the link that was late in the trace, and the node is still
-stopped late (A) or stopped less often (B).
+in 8 of 10): met as predicted. Neither variant fixes the stop. A is the informative result: it removes the late race-side wake
+(0 to 1 ms against a tail to 1209) and the node is still stopped late, so that wake is not the only late link. B stops the
+node less often.
 
 Reading, unverified: in the control the race side completes on a ZIO worker thread, so waking the body to interrupt it is an
 internal submission to that worker's local queue. In A and B the stop is issued from the heartbeat thread, so waking the body
 is an external submission and takes the global-queue path (the 64th-iteration pickup) that the trace found for the race side.
 This was not traced (the interruption of the body has no trace line) and is a hypothesis.
 
-Consequence: the late wake-up cannot be removed by moving the fence's signal or the race to the heartbeat executor, because
-every fiber the stop must wake lives on the default executor. It is a property of a saturated default executor under this ZIO
+`OversubscribedFenceSpec` failing 60 of 60 hosted attempts and 13 of 13 local runs makes it a reliable failing test; it is not a
+verification of any fix. Consequence: the late wake-up is not removed by moving the fence's signal or the race to the heartbeat
+executor, because every fiber the stop must wake lives on the default executor. It is a property of a saturated default executor under this ZIO
 version. What the code guarantees is the signal at `lease - margin`.

@@ -162,7 +162,8 @@ A node of 2 s of unyielding CPU overlapped a takeover by about 800 ms on the lap
 the fence fires on time, but the fiber that acts on its signal is woken from outside ZIO's scheduler and, with the default
 executor saturated, waits behind the work (read from ZIO 2.1.26's scheduler and measured on a laptop: up to 64 times your
 longest CPU slice between yield points). Keep `margin` above 64 times that slice plus the scheduling delay you expect at your
-worst load, and do not assume a yielding node is stopped before expiry on a loaded host. A run reported as `Unconfirmed` may
+worst load (a rule derived from ZIO 2.1.26's scheduler and checked on a laptop, not measured on hosted runners; a ZIO upgrade can
+change it), and do not assume a yielding node is stopped before expiry on a loaded host. A run reported as `Unconfirmed` may
 have started its next node after the lease expired; the idempotency key is the only protection against doing that node's side
 effect twice. Nothing was measured at the defaults (30 s lease, 5 s margin); treat the rule,
 not the numbers, as the advice.

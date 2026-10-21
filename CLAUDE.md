@@ -578,8 +578,10 @@ worker. At 2 processors, 6 yielding burners, lease 1.2 s, margin 0.4 s, 8 trials
 817 to 1113 ms (3 runs, passed); 20 ms slices, up to 2049 ms (delay about 1250 ms against 64 x 20 = 1280; 2 runs, failed); 50 ms
 slices, up to 2504 ms (3 runs, failed). My prediction before those runs, 64 x slice divided by the worker count, was wrong by that
 factor. The rule that follows: the margin must exceed 64 times the longest CPU slice between yield points of any node, plus the
-scheduling delay. At the default 5 s margin a 50 ms slice (3.2 s) fits; the 0.4 s margin `SaturationSpec` uses does not. This is a
-reading of one ZIO version's bytecode plus laptop measurements, not a measured property of the hosted runners.
+scheduling delay. At the default 5 s margin a 50 ms slice (3.2 s) fits; the 0.4 s margin `SaturationSpec` uses does not. Status of
+this rule: derived from ZIO 2.1.26's bytecode and checked on a laptop (slices of 5, 20 and 50 ms), not measured on hosted
+runners, and a ZIO upgrade can change it. The hosted measurements it is consistent with are the trials near 3 s of a 50 ms slice
+test (`OversubscribedFenceSpec`); nothing was measured there with other slice lengths.
 `Unconfirmed` does not mean no node ran after the lease expired. In run 39343719621 the run ended as `Left(Unconfirmed)` with
 `afterRan = 1`: the stop was delivered when the burners ended and the next node had already started. A node can execute, and
 bill, and act on the world, after the lease has expired and a takeover is possible, while the run reports a stop. Write-once
@@ -588,12 +590,16 @@ only mitigation.
 Race placement, tried on 2026-10-20 (30 dispatches on a branch since deleted, run ids and the table in
 `measurements/results/race-placement-runs.txt` and `measurements/race-placement-predictions.md`): variant A (the race's waiting
 side on the heartbeat executor) and variant B (a watcher on the heartbeat executor interrupts the body directly) both wake the
-race side at once, and neither stops the node sooner. A's yielding node was interrupted at 961 to 2023 ms on JDK 17 and 1408 to
+race side at once, and neither fixes the stop. A is the informative one: it removed the late race-side wake (0 to 1 ms against a
+tail of 1209) and the node was still stopped late, so the late race-side wake is not the only late link. A's yielding node was interrupted at 961 to 2023 ms on JDK 17 and 1408 to
 2008 on JDK 21 (control: 959 to 2014 and 1004 to 2009); B's was never interrupted in 10 of 20 attempts (control: 1 of 20). A new
 test, `OversubscribedFenceSpec` (8 trials of a leased run with 3 x cores yielding burners of 50 ms, each required to be
 interrupted before the lease expires; kept in `measurements/`, not in the build), failed in 60 of 60 hosted job attempts for all
-three variants, and in 13 of 13 local runs on the unmodified guard. The wake-up delay is therefore not removed by moving the
-fence's signal or the race; see the mechanism above. Not in the suite because it would be red.
+three variants, and in 13 of 13 local runs on the unmodified guard: a reliable failing test, which is evidence of the problem and
+not a verification of any fix. The wake-up delay is therefore not removed by moving the fence's signal or the race; see the
+mechanism above. Not in the suite because it would be red. Premise of the user-side remedy, laptop only: the same test with the
+burners' slices run on the blocking pool (`attemptBlocking`, default executor left free) passed, every trial interrupted at 832 to
+1001 ms (5 runs of 8 trials, 2 processors); it was not run on a hosted runner.
 Rerun policy: a job that fails in `lint` with `scalafmt: failed to download .scalafmt.conf` (run 39341962750, JDK 21) is the
 network fetching scalafmt-core; re-run that job once. A failing test is read first (name, assertion, timeline) and recorded here
 before any re-run, and a re-run that passes is not a fix. On a hosted CI runner with fewer cores a red
