@@ -16,7 +16,8 @@ import zio.*
  * extends the overlap by that long. The fence also needs its fiber to be scheduled, and the fiber
  * that acts on its signal is woken from outside ZIO's scheduler: on a saturated default executor
  * that wake-up waited up to seconds on hosted runners (CLAUDE.md, CI paragraph). A run reported as
- * `Unconfirmed` may therefore have started a node after the lease expired.
+ * `Unconfirmed` may therefore have started a node after the lease expired. Keep CPU slices below
+ * the margin divided by 64, or run CPU-bound work off the default executor (README, Leases).
  *
  * Assumes the holder's monotonic clock and the store's clock tick at the same rate. On Linux
  * `nanoTime` may not count a host suspend, so after one the holder cannot see the gap, and only its

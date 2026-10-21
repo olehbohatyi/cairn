@@ -3,11 +3,11 @@
 # 38916599171, 39017577964, 39076499920).
 # The first run on a clean cache is the authoritative one: later runs reuse sbt 2's disk cache and
 # print partial totals. The cache stays on (runs are short; disabling it is a cost-benefit call not made).
-# KNOWN INTERMITTENT FAILURE: SaturationSpec, "renewals hang, the node yields between 50 ms slices" (the yielding test), fails on
-# hosted runners: 39144368230 (JDK 21), 39174303938 (JDK 21), 39342659244 (JDK 17), 39343719621 (JDK 17); its non-yielding twin
-# failed once, 39135840787 (JDK 17), and was loosened. The cause is traced (CLAUDE.md, CI paragraph): a fiber woken from outside
-# ZIO's scheduler waits behind CPU-bound work. Read the failure, do not re-run until green and call it fixed; main stays red on
-# this test until the signal-timing seam lands.
+# FORMER INTERMITTENT FAILURE: SaturationSpec's yielding test failed on hosted runners (39144368230 and 39174303938 on JDK 21,
+# 39342659244 and 39343719621 on JDK 17; its non-yielding twin once, 39135840787, JDK 17) because it asserted when the node
+# stops, which the code does not promise: a fiber woken from outside ZIO's scheduler waits behind CPU-bound work (CLAUDE.md, CI
+# paragraph). The tests now assert the fence's signal (LeaseProbe) and the outcomes the code allows. A red SaturationSpec now means
+# the signal was late, missing or duplicated: read it, and do not re-run until green and call it fixed.
 # No secrets are used or needed here.
 name: ci
 

@@ -17,8 +17,8 @@ private[cairn] object RunLeasing:
    * from ZIO's default executor, which a node that does CPU work without yielding can occupy
    * entirely. Without this the renewals are queued behind that work and a healthy run is stopped as
    * an `Unconfirmed` loss (`SaturationSpec`, first test, fails without it). The beat's placement is
-   * demonstrated. The fence's is not: moving it back failed nothing, but that test ran on a laptop
-   * where the wake-up delay below does not occur. The race's was tried on hosted runners (waiting
+   * demonstrated. The fence's is too, by the signal-timing assertions of `SaturationSpec` (moved
+   * back, they fail; CLAUDE.md, the seam bullet). The race's was tried on hosted runners (waiting
    * side on this executor): it wakes at once and the node is still stopped late. The fence and its
    * signal are prompt on these threads (hosted trace: fired at 800 to 803 ms, signal complete
    * within 2 ms); the fiber that acts on the signal is woken from outside ZIO's scheduler and, with

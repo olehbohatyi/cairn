@@ -540,7 +540,8 @@ run 39144368230 (commit d2ba004): the fence's stop did not take effect before th
 afterRan = 1, Right`), the same outcome as the fence removed. (3) Yielding test, JDK 21, run 39174303938 (same commit): the
 stop took effect only after the node had run all its slices (`interrupted = None, afterRan = 0, Left(Unconfirmed)`, returned
 at 2010 ms against a fence due near 800 ms and an expiry near 1200 ms). (2) and (3) fail different assertions
-(`afterRan == 0` and `interrupted.isDefined`), are unexplained, and the test is unchanged. Each is one failure among few
+(`afterRan == 0` and `interrupted.isDefined`), are explained below, and the test was changed on 2026-10-21 to assert the
+fence's signal, not the stop (the seam bullet under Open decisions). Each is one failure among few
 attempts: an observation, not a rate.
 The distribution is the stronger finding. In ten dispatched runs at d2ba004 (39172436373, 39172693038, 39172966543,
 39173258907, 39173520119, 39173782096, 39174022391, 39174303938, 39174548920, 39174845420) the yielding node (a 50 ms slice
@@ -1488,7 +1489,7 @@ Recorded at the code that would change, not just here.
     is, a renewal is abandoned after `renewEvery` (`disconnect` plus a timeout; an
     uninterruptible call does not stall the tick, tested) and only one is in
     flight at a time, so a hung call holds one connection and not one per tick.
-    Observed on hosted runners, unexplained (details and run ids in the CI paragraph under Commands): in `SaturationSpec`'s yielding test the fence's stop did not take effect before the next node in one run (`39144368230`, `afterRan = 1`, the outcome of the fence removed) and took effect only after the node had finished in another (`39174303938`, `afterRan = 0`); in 7 of 10 runs on each JDK the yielding node was interrupted only when its work ended. Under investigation; until it is explained, do not read the fence as a guarantee on a loaded 2-core host.
+    Observed on hosted runners, since explained (the signal is prompt, the stop is delayed; details and run ids in the CI paragraph under Commands, and the stop-time promise bullet below): in `SaturationSpec`'s yielding test the fence's stop did not take effect before the next node in one run (`39144368230`, `afterRan = 1`, the outcome of the fence removed) and took effect only after the node had finished in another (`39174303938`, `afterRan = 0`); in 7 of 10 runs on each JDK the yielding node was interrupted only when its work ended. Do not read the fence as a promise of when the run stops on a loaded host; it promises the signal.
   - Limits, stated. The fence assumes the holder's monotonic clock and the store's
     tick at the same rate; on Linux `nanoTime` may not count a host suspend, so
     after one the holder cannot see the gap and only its next renewal reveals the
@@ -1615,12 +1616,11 @@ Recorded at the code that would change, not just here.
     own thread): a healthy run completes and the claimer never gets the lease; with
     the beat and fence back on the default executor the same test fails (3 runs
     clean with the executor, the mutation caught; moving only the beat back is also
-    caught). The beat's placement is demonstrated by that test. The fence's and the race's are not:
-    moving only the fence back, and a variant that also ran the race on the heartbeat executor, failed
-    nothing, but those tests ran on a laptop where the wake-up delay described in the CI paragraph does not
-    occur, so that result says nothing about their placement (corrected 2026-10-20). Tested on hosted runners since: moving the
-    race's waiting side to the heartbeat executor wakes it at once (0 to 1 ms after the signal in 19 of 20 attempts, against 5 to
-    1209 ms for the control) and the node is still stopped late (CI paragraph, race-placement series). The failing assertion with the beat and fence on the default
+    caught). The beat's placement is demonstrated by that test, and the fence's by the signal-timing assertions
+    (the seam bullet below: moved back to the default executor, the non-yielding test fails in 4 of 4 runs). The race's waiting
+    side was tried on the heartbeat executor on hosted runners: it wakes at once (0 to 1 ms after the signal in 19 of 20 attempts,
+    against 5 to 1209 ms for the control) and the node is still stopped late, so that placement brings nothing
+    (CI paragraph, race-placement series). The failing assertion with the beat and fence on the default
     executor is the healthy run's result, `Left(StoreFailed(LeaseLost(Unconfirmed)))`
     instead of `Right`; the claimer did not need to take the lease for it to fail.
     Two threads serve every leased run in the JVM, on the assumption that a tick is a
@@ -1640,11 +1640,9 @@ Recorded at the code that would change, not just here.
     that counts is a claim that lands before the holder's release, and only the
     non-yielding case shows one. With that version, in 17 completed runs, one run
     was interrupted at 1305 ms against an expiry near 1205 and failed it; three more
-    runs of the 20 gave no result (an sbt client stall, as noted elsewhere). The test
-    now asserts that the run stops as `Unconfirmed` and that the next node never
-    runs (a node placed after the busy one ran 0 times in every run; with the race
-    that acts on the heartbeat's signal removed, the node after it runs and the test
-    fails), and prints the timings. A node that never yields was interrupted when
+    runs of the 20 gave no result (an sbt client stall, as noted elsewhere). The tests
+    now assert the fence's signal timing and the outcomes the code allows, not the stop (the seam bullet below), and
+    print the timings. A node that never yields was interrupted when
     its 2 s of work ended (on hosted JDK 17 not always: the node can end without having seen the interrupt, and the run
     then either still stops before the next node or goes on to it and finishes (seen once in seven attempts); the test asserts the
     takeover came before the holder returned and that the outcome is one of those two, not that the stop landed), at 2011 to 2026 ms, 25 runs: the claimer, polling from its
@@ -1679,6 +1677,36 @@ Recorded at the code that would change, not just here.
     0.1 ms more per leased run, within the spread of two measurements. Claim and
     release daemons stay on the caller's executor: the claim happens before the
     work, and the release after it.
+  - The stop-time promise: DECIDED (2026-10-21). cairn promises the signal, not the stop: the fence completes its signal at
+    `lease - margin` after the last confirmed renewal was sent, and that is what the tests assert (the seam, next bullet). When the
+    node stops depends on waking fibers on the default executor and is not promised. A run reported as `Unconfirmed` may have
+    started a node after the lease expired (run 39343719621), so the idempotency key is the only protection against that node's
+    side effect running twice. The user-facing rule (README, `RunLease` comment): keep CPU slices below the margin divided by 64,
+    or run CPU-bound work off the default executor; LLM nodes are IO-bound and do not normally hit this. Status of the 64:
+    derived from ZIO 2.1.26's bytecode and checked on a laptop, not measured on hosted runners, and a ZIO upgrade can change it.
+    Rejected, with the evidence: a hard limit where the caller abandons a node that outlives the lease. Variant B abandoned the
+    node (never interrupted in 10 of 20 attempts) and the caller still returned at 1267 to 2011 ms, because the caller is itself a
+    default-executor fiber woken from outside; the abandoned node keeps burning CPU and acting, and it would need a new public
+    error. Not built, by decision: a library helper that moves a node's CPU work to the blocking pool (new public API). Caveat of
+    the user-side remedy: `attemptBlocking` uses a large pool that on a real deployment may compete with JDBC on the same pool,
+    which the lease pool avoids. The evidence for the remedy is laptop-only: the oversubscribed test with its slices on the
+    blocking pool passed in 5 of 5 runs, every trial interrupted at 832 to 1001 ms. Open, not established: a hosted run of that
+    test, and a hosted run with a slice other than 50 ms.
+  - The signal-timing seam: BUILT (2026-10-21). `LeaseProbe` (`core`, `private[cairn]`): an ambient `FiberRef` observer set with
+    `LeaseProbe.within`, captured once in `Heartbeat.start`, called by the fence's own branch after `signal.succeed` has
+    returned, with the promise's completion state read from the promise (so a `fire` that does nothing is caught). Observers must
+    not block: they run on a heartbeat thread. `SaturationSpec` asserts, for the yielding node, the non-yielding node and a
+    3 x cores oversubscribed case (5 trials), that the fence signalled exactly once 790 to 950 ms after the claim, and that the
+    outcome is one the code allows (`Unconfirmed`, with or without the next node having started, or ran on to its end); the stop
+    timing is printed, not asserted. The window: 470 hosted oversubscribed trials had fires at 800 to 804 ms and signals at 800
+    to 805; 15 local runs with 6 and 12 burners, 800 to 809 ms. `LeaseProbeVisibilitySpec` (package `outside`, using `typeCheck`)
+    fails if `LeaseProbe` becomes visible outside `cairn`, with a public member as the control. Mutations, each run against
+    `SaturationSpec` at 2 processors: fence never fires (branch unreachable), 3 tests fail; fence at `lease` instead of
+    `lease - margin`, 3 fail (fires at 1200 to 1204 ms); `fire` doing nothing, 3 fail; fence moved back to the default executor:
+    the non-yielding test failed in 4 of 4 runs (the fence fired at 2001 to 2002 ms, when the burners ended) and the oversubscribed
+    test in 3 of 4 (fires at 953, 2755 and 3003 ms in some trials), the yielding test passed in 4 of 4. So the fence's placement
+    on the heartbeat executor is now demonstrated, by the non-yielding test every time and by the oversubscribed test in 3 of 4
+    runs. Local stability of the new assertions: 15 of 15 unmutated runs passed (10 at 2 processors, 5 at the default 4 cores).
   - The lease floor, a stopgap. `RunLease.of` refuses a lease under
     `RunLease.MinLease` (3 s) unless `allowShortLease = true`. Basis
     (`measurements/results/noise-and-decomposition.txt`, 300 samples per line,

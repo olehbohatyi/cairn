@@ -160,13 +160,18 @@ same node was interrupted before the lease expired in 2 of 10 runs on JDK 17 and
 each only when its 2 s of work ended, which is the non-yielding case: the holder ran about 800 ms past the takeover.
 A node of 2 s of unyielding CPU overlapped a takeover by about 800 ms on the laptop. The cause, traced on the hosted runners:
 the fence fires on time, but the fiber that acts on its signal is woken from outside ZIO's scheduler and, with the default
-executor saturated, waits behind the work (read from ZIO 2.1.26's scheduler and measured on a laptop: up to 64 times your
-longest CPU slice between yield points). Keep `margin` above 64 times that slice plus the scheduling delay you expect at your
-worst load (a rule derived from ZIO 2.1.26's scheduler and checked on a laptop, not measured on hosted runners; a ZIO upgrade can
-change it), and do not assume a yielding node is stopped before expiry on a loaded host. A run reported as `Unconfirmed` may
-have started its next node after the lease expired; the idempotency key is the only protection against doing that node's side
-effect twice. Nothing was measured at the defaults (30 s lease, 5 s margin); treat the rule,
-not the numbers, as the advice.
+executor saturated, waits behind the work. So:
+
+- cairn promises the signal, not the stop. The fence fires at `lease - margin` after the last confirmed renewal; the tests check
+  that, on hosted runners too. When the node stops is not promised.
+- Keep CPU slices below the margin divided by 64, or run CPU-bound work off the default executor (for instance in
+  `ZIO.attemptBlocking`; those pools are large and shared, and on a real deployment may compete with JDBC on the same pool, which
+  the lease pool avoids). The 64 is derived from ZIO 2.1.26's scheduler and checked on a laptop, not measured on hosted runners, and a
+  ZIO upgrade can change it.
+- Treat `Unconfirmed` as "a node may have started after expiry". The idempotency key is the only protection against doing that
+  node's side effect twice.
+- LLM nodes are IO-bound and do not normally hit this; the rule concerns nodes with real CPU work (parsing, embedding, large
+  JSON). Nothing was measured at the defaults (30 s lease, 5 s margin).
 
 ## Known limits
 
