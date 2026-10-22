@@ -1752,9 +1752,16 @@ Recorded at the code that would change, not just here.
     1 of 4 is not a significant difference (one-sided exact p of 0.25), so this shows the timeouts did not recur in 12 attempts and
     does not show they are gone. A fresh `all` run, `39629113385` (testAll job 4 m 43 s, against 3 m 56 s, 4 m 05 s and
     4 m 40 s before the global `Tags.limit`): everything executed (storePostgres 229 tests in 1 m 19 s, storeMemory 142 + 4, examples
-    21; kill gap 2701 ms, pending-kill resume 48 ms). That is the longest of four samples, 3 s above the previous longest, so the
-    global restriction is not shown to cost much and is left global; one sample cannot rule out a few tens of seconds. A manual run
-    on an unchanged commit executes no passing test unless `fresh=true` is set.
+    21; kill gap 2701 ms, pending-kill resume 48 ms). Three more fresh `all` runs
+    (`39699967877`, `39700486862`, `39700885601`, 2026-10-22, all green, everything executed) took 4 m 41 s, 3 m 49 s and 3 m 44 s.
+    With the first, four samples with the limit: 4 m 43 s, 4 m 41 s, 3 m 49 s, 3 m 44 s, mean 4 m 14 s; three samples before it
+    (4 m 05 s, 3 m 56 s, 4 m 40 s), mean 4 m 14 s. The means agree to the second and the ranges overlap, so the global restriction
+    is not shown to cost anything measurable on a hosted runner and is left global (seven samples in all; they could hide a
+    difference of tens of seconds). A manual run on an unchanged commit executes no passing test unless `fresh=true` is set. That
+    switch was checked in the logs, not assumed: in a normal run the `setup-sbt` disk-cache key is restored (and reported as a
+    primary-key hit when the run ends); in the fresh runs the input reads `disk-cache: false` and neither a disk-cache restore nor a
+    save appears, while the runner and `setup-java` caches are restored as before (JDK 21 jobs of `39625572984` and `39629113385`
+    against `39699596050`).
   - The lease floor, a stopgap. `RunLease.of` refuses a lease under
     `RunLease.MinLease` (3 s) unless `allowShortLease = true`. Basis
     (`measurements/results/noise-and-decomposition.txt`, 300 samples per line,
