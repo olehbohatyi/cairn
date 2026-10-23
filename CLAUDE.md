@@ -95,7 +95,13 @@ enum GraphError[+E]:
   case StoreFailed(nodeId: NodeId, error: StoreError)
   case JudgeTimedOut(nodeId: NodeId, timeout: Duration)
   case BudgetCurrencyMismatch(nodeId: NodeId, mismatch: CurrencyMismatch)
+  case AwaitingApproval(suspended: Suspended)
+  case ApprovalDenied(nodeId: NodeId, decidedBy: String, reason: Option[String])
+  case RunBusy(runId: RunId, holder: String, expiresAt: Instant, mayHavePartlyRun: Boolean)
 ```
+
+The first seven are the original contract; the last three arrived with gates and leases and are
+described under "Gate and suspension" in Open decisions.
 
 `BudgetCurrencyMismatch` was added with the budget check. It
 means a ceiling and the run's spend could not be compared because they are in
@@ -317,7 +323,7 @@ core           graph ADT, interpreter, budget, GraphError
 llm            LlmClient, structured outputs, tiering
 store-memory   in-memory checkpoints
 store-postgres plain JDBC + HikariCP (see Stack note)
-store-dbos     adapter over dbos4s
+store-dbos     planned, not built: a scaffold spec only, no code and no dbos4s dependency
 testkit        stubbed LLM, recorded fixtures, graph assertions
 examples       runnable, scala-cli friendly
 ```
@@ -343,7 +349,8 @@ reopen the split above.
 ## Stack
 
 Versions verified 2026-09-15. Pin them in `project/Dependencies.scala`; do not
-bump anything in this file without checking the notes below first.
+bump anything in this file without checking the notes below first. A row for a library
+that is not in the build is a note, not a pin.
 
 ### Toolchain
 
@@ -370,8 +377,8 @@ is to publish from 3.3.8, which every 3.3-through-3.9 consumer can read.
 | `dev.zio::zio`, `zio-streams`, `zio-test` | `2.1.26` | |
 | `dev.zio::zio-schema`, `zio-schema-json` | `1.8.7` | checkpoint codecs + JSON Schema |
 | `dev.zio::zio-http` | `3.3.3` | `llm`'s Anthropic transport |
-| `dev.zio::zio-opentelemetry` | `3.1.18` | 4.0.0 is still RC12; stay on 3.1.x |
-| dbos4s | resolve latest | `store-dbos` only |
+| `dev.zio::zio-opentelemetry` | `3.1.18` | not in the build (tracing is unbuilt); a note for when it is: 4.0.0 is still RC12, stay on 3.1.x |
+| dbos4s | not in the build | removed 2026-10-23 with no code using it; it was `xyz.matthieucourt` `dbos4s-transact0.9` 0.1.0, resolve latest again when the adapter is written |
 | testcontainers-scala | resolve latest | `store-postgres` tests |
 
 Entries marked *resolve latest* were not pinned at the time of writing — check
@@ -498,7 +505,11 @@ judge's first word — that bug silently broke the fail-safe default once alread
 - Conventional Commits. `feat`, `fix`, `chore`, `docs`, `refactor`, `test`.
 - Documentation is signal only. No boilerplate, no restating what the code says,
   no "in this section we will". Trim aggressively.
-- All mdoc snippets must compile. A doc example that does not compile is a bug.
+- Only the "What exists today" README snippet is compile-checked (`ReadmeApiSpec`, by text equality
+  with a compiled copy). The README's other Scala blocks are target API or build lines and are not
+  compiled. `docs/index.md` is a placeholder with no snippets, so `sbt docs/mdoc` checks nothing and
+  CI does not run it (mdoc also prints a `NoSuchFieldException: path` and still succeeds). Real mdoc
+  snippets are not planned for 0.1.0; revisit if wanted.
 - README-driven: when adding a feature, write its README paragraph and example
   first, then implement. If the example is awkward to write, the API is wrong.
 - Do not add a dependency to `core` without asking.
@@ -516,7 +527,7 @@ judge's first word — that bug silently broke the fail-safe default once alread
 sbt lint          scalafmtCheck + scalafix --check
 sbt testAll       unit + integration (needs Docker)
 sbt testFast      unit only, offline, no Docker (examples: only its two offline specs)
-sbt docs/mdoc     build and typecheck documentation
+sbt docs/mdoc     builds the placeholder docs site: no snippets, not run in CI
 ```
 
 `examples/` holds the claims scenario (`ClaimsExample.scala`, runnable with `scala-cli` after a
@@ -1803,7 +1814,9 @@ Recorded at the code that would change, not just here.
     guard's policy for any stored text of another version.
   - Verified. Counts, taken with `sbt "<module>/testOnly cairn.*"` (the plain `test` task
     printed one summary line here that was not the module's total and is not used).
-    At HEAD, 0 failed in each: core 71, storeMemory 142, storePostgres 229 (three full runs of the last, all 229 passed). By
+    On 2026-10-21 and 22 (hosted fresh runs and local), 0 failed in each: core 71, llm 66, storeMemory 146,
+    storeDbos 1, testkit 18, examples 21 (18 acceptance, 3 offline), storePostgres 229. Counts elsewhere in
+    this file were true when written and are not kept current: take them from `sbt "<module>/testOnly cairn.*"`. By
     commit, measured by running each: storeMemory 132 at `81f3410`, 133 at
     `6829562` (`OverlapSpec` 1, commit `57b297e`), 137 before `ecc4318`, 139 at
     `a5eaca3`, 142 with `SaturationSpec` (3). core 68 and storePostgres 227 are the figures reported at `81f3410`, not
