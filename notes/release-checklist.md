@@ -59,7 +59,7 @@ Facts are from the repository as of this note; items marked "to verify" were not
     (ubuntu runners have Docker; to verify). The workflow is untested: the first push is its test. `testAll`
     (`;test` over the root aggregate) needs Docker (`storePostgres`, `ClaimsAcceptanceSpec`) and is run by hand
     before any tag.
-12. **Known limits to put in front of users.** Done in the README ("Known limits"): the idempotency-key open window,
+12. **Known limits to put in front of users.** Done in the README ("Known limits"): the open window around a side effect (cairn provides no idempotency key yet),
     the single-currency assumption, `FanOut` budget overshoot, graph changes under a live `RunId`, and leases.
     That section is not tied to any test.
 13. **Unverified until a real tag push:** publishing from sbt 2 with `sbt-ci-release`, and namespace verification.

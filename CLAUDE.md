@@ -158,10 +158,16 @@ nothing else, so there is no ergonomic way to reach for `Instant.now`.
 ## Known open window
 
 A node whose side effect landed but whose checkpoint did not. The library cannot
-close this — the email provider is not in our transaction. Mitigation: every
-`Effect` receives an idempotency key derived from `(runId, nodeId, attempt)`,
-easy to pass through to Stripe, SES or an upsert. Document this prominently;
-the honest treatment is a credibility signal.
+close this — the email provider is not in our transaction. **No library-provided mitigation
+exists yet.** `Effect.run` receives only its input, and nothing hands a node
+`(runId, nodeId, attempt)`; this section, the README and later notes said every `Effect` receives
+an idempotency key, which was untrue until a review found it on 2026-10-23. Workaround today: the
+caller derives a key from the `RunId` it supplies and the node's own id (ids must be unique in the
+graph), which is stable across a crash and resume; inside a `Loop` the body cannot see its attempt
+(it gets an opaque `Feedback` string after a rejection), so a non-idempotent side effect belongs in
+a node after the loop. Planned, not built: an ambient read-only accessor set by the interpreter
+(new public API, needs sign-off; design note `notes/idempotency-key-design.md`). Say it plainly in
+the README: the honest treatment is a credibility signal.
 
 ## What wraps the graph at run time
 
@@ -586,8 +592,8 @@ test (`OversubscribedFenceSpec`); nothing was measured there with other slice le
 `Unconfirmed` does not mean no node ran after the lease expired. In run 39343719621 the run ended as `Left(Unconfirmed)` with
 `afterRan = 1`: the stop was delivered when the burners ended and the next node had already started. A node can execute, and
 bill, and act on the world, after the lease has expired and a takeover is possible, while the run reports a stop. Write-once
-commits keep the stored state consistent; they do not prevent the second execution of a side effect. The idempotency key is the
-only mitigation.
+commits keep the stored state consistent; they do not prevent the second execution of a side effect. No library-provided mitigation
+exists (the known open window); a key the caller derives from the `RunId` and node id is the only protection.
 Race placement, tried on 2026-10-20 (30 dispatches on a branch since deleted, run ids and the table in
 `measurements/results/race-placement-runs.txt` and `measurements/race-placement-predictions.md`): variant A (the race's waiting
 side on the heartbeat executor) and variant B (a watcher on the heartbeat executor interrupts the body directly) both wake the
@@ -1273,9 +1279,9 @@ Recorded at the code that would change, not just here.
     stalls past its lease overlaps the next holder and both can run, and bill, the
     same uncommitted nodes. Writes are write-once per key, so state is not
     corrupted. The longest stall a holder survives before its heartbeat is missed
-    was measured (see "Stall measurement" below), and the idempotency key
-    is a mitigation only for callers who pass it through; nothing in cairn forces
-    them to.
+    was measured (see "Stall measurement" below), and cairn provides no
+    idempotency key to dedupe it with (the known open window); a caller-derived
+    key is the only mitigation.
 
   Built in step (b), in `CheckpointStore` (twenty methods now) and both stores:
   - Gate state, `cairn_gate`, primary key `(run, gate position, attempt)`, the
@@ -1502,8 +1508,8 @@ Recorded at the code that would change, not just here.
     fence until it yields. A process that is paused whole (a GC or VM freeze) may
     commit once after its lease expired, before its fence fiber runs. An
     interrupted in-flight node is re-run, and billed again, by the next holder;
-    the tokens are paid either way. Idempotency keys are a mitigation only for
-    callers who pass them through; nothing in cairn forces them to. The 30 s
+    the tokens are paid either way. cairn provides no idempotency key yet; a
+    key the caller derives is the only mitigation. The 30 s
     default is an inference, not a measurement: the stall measurement used a 500
     ms lease with the same ratios (renewal at a third, margin at a sixth), and
     even there a healthy run was stopped in 1 of 14 trials across the two
@@ -1519,8 +1525,8 @@ Recorded at the code that would change, not just here.
     So an overlap cannot corrupt what is stored: a gate evaluation is write-once
     and a decision is a compare-and-swap too. What it can do is run a node's
     external effect twice and bill it twice, for the nodes both holders reached
-    before one of them committed: the known open window, with the idempotency key
-    as its only mitigation, and a real hazard for any node with a side effect. The
+    before one of them committed: the known open window, with a caller-derived key
+    as its only mitigation (cairn provides none), and a real hazard for any node with a side effect. The
     stall measurement bounds how long an overlap lasts (112 ms at most for a 200
     ms uninterruptible node, with a 500 ms lease); it does not make an overlap
     impossible.
@@ -1680,8 +1686,9 @@ Recorded at the code that would change, not just here.
   - The stop-time promise: DECIDED (2026-10-21). cairn promises the signal, not the stop: the fence completes its signal at
     `lease - margin` after the last confirmed renewal was sent, and that is what the tests assert (the seam, next bullet). When the
     node stops depends on waking fibers on the default executor and is not promised. A run reported as `Unconfirmed` may have
-    started a node after the lease expired (run 39343719621), so the idempotency key is the only protection against that node's
-    side effect running twice. The user-facing rule (README, `RunLease` comment): keep CPU slices below the margin divided by 64,
+    started a node after the lease expired (run 39343719621), so protection against that node's side effect
+    running twice has to come from the caller: cairn provides no idempotency key yet, derive one from the `RunId` and node id
+    (the known open window). The user-facing rule (README, `RunLease` comment): keep CPU slices below the margin divided by 64,
     or run CPU-bound work off the default executor; LLM nodes are IO-bound and do not normally hit this. Status of the 64:
     derived from ZIO 2.1.26's bytecode and checked on a laptop, not measured on hosted runners, and a ZIO upgrade can change it.
     Rejected, with the evidence: a hard limit where the caller abandons a node that outlives the lease. Variant B abandoned the
