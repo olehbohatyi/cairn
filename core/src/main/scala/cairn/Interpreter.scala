@@ -315,7 +315,11 @@ object Interpreter:
           case None =>
             Budget.spending(store, runId, n.id) {
               for
-                outcome <- Cost.ref.locally(Spend.empty)(n.run(input).either <*> Cost.ref.get)
+                outcome <- Cost.ref.locally(Spend.empty)(
+                  IdempotencyKey
+                    .within(IdempotencyKey.derive(runId, checkpointId, attempt))(n.run(input))
+                    .either <*> Cost.ref.get
+                )
                 (rawResult, spend) = outcome
                 now <- Clock.instant
                 result <- rawResult match
@@ -479,7 +483,11 @@ object Interpreter:
           case None =>
             Budget.spending(store, runId, owner) {
               for
-                outcome <- Cost.ref.locally(Spend.empty)(compute.either <*> Cost.ref.get)
+                outcome <- Cost.ref.locally(Spend.empty)(
+                  IdempotencyKey
+                    .within(IdempotencyKey.derive(runId, verdictId, attempt))(compute)
+                    .either <*> Cost.ref.get
+                )
                 (raw, spend) = outcome
                 now <- Clock.instant
                 verdict <- raw match
