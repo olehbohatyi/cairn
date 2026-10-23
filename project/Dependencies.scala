@@ -10,7 +10,6 @@ object Dependencies {
   private val zioVersion       = "2.1.26"
   private val zioSchemaVersion = "1.8.7"
   private val zioHttpVersion   = "3.3.3"
-  private val dbos4sVersion             = "0.1.0"  // resolve-latest, checked 2026-09-15
   private val testcontainersScalaVersion = "0.44.1" // resolve-latest, checked 2026-09-15
   private val hikariCPVersion   = "7.1.0"
   private val postgresqlVersion = "42.7.13"
@@ -47,10 +46,10 @@ object Dependencies {
   val storePostgres: Seq[ModuleID] =
     Seq(hikariCP, postgresql, zioSchemaJson, zioTest, zioTestSbt, testcontainersScalaCore, testcontainersScalaPostgres)
 
-  // dbos4s artifact ids embed the DBOS transact protocol version they target (transact0.9).
-  val dbos4s = "xyz.matthieucourt" %% "dbos4s-transact0.9" % dbos4sVersion
 
-  val storeDbos: Seq[ModuleID] = Seq(dbos4s, zioTest, zioTestSbt)
+  // No dbos4s until the adapter has code: store-dbos is a scaffold (see CLAUDE.md, Modules). The artifact was
+  // xyz.matthieucourt "dbos4s-transact0.9" 0.1.0; its ids embed the DBOS transact protocol version they target.
+  val storeDbos: Seq[ModuleID] = Seq(zioTest, zioTestSbt)
 
   val testkit: Seq[ModuleID] = Seq(zioTest, zioTestSbt)
 
