@@ -147,7 +147,7 @@ without yielding on every core does not starve the renewals (`SaturationSpec`). 
 loses its lease is told to stop before the lease expires, but a node already running finishes first
 (see below), so two holders can briefly overlap; checkpoints are write-once, so the
 state stays consistent, and the cost is a node run (and billed) twice. Making that node's side
-effect safe to repeat is the caller's job: cairn does not yet give a node an idempotency key (see Known limits).
+effect safe to repeat is the caller's job, and `IdempotencyKey.current` gives the body the key to do it with (see Known limits).
 `RunBusy.mayHavePartlyRun` says which of the two situations a busy run is in.
 
 A node is stopped only where it yields. CPU-bound work in a node must yield between steps (`ZIO.yieldNow`)
@@ -169,18 +169,20 @@ executor saturated, waits behind the work. So:
   `ZIO.attemptBlocking`; those pools are large and shared, and on a real deployment may compete with JDBC on the same pool, which
   the lease pool avoids). The 64 is derived from ZIO 2.1.26's scheduler and checked on a laptop, not measured on hosted runners, and a
   ZIO upgrade can change it.
-- Treat `Unconfirmed` as "a node may have started after expiry". cairn gives nodes no idempotency key yet (see Known limits), so
-  make the side effect itself safe to repeat, with a key you derive yourself.
+- Treat `Unconfirmed` as "a node may have started after expiry". Pass `IdempotencyKey.current` to the provider (see Known
+  limits) and make the side effect safe to repeat.
 - LLM nodes are IO-bound and do not normally hit this; the rule concerns nodes with real CPU work (parsing, embedding, large
   JSON). Nothing was measured at the defaults (30 s lease, 5 s margin).
 
 ## Known limits
 
-- **A crash after a side effect, before its checkpoint.** The node runs again, and cairn gives the node no idempotency key
-  yet: a node body receives only its input, and no library-provided mitigation exists (planned, not built). Today derive a key
-  yourself from the `RunId` you supply and the node's own id (ids must be unique across your graph for that to hold), and pass
-  it to the provider (Stripe, an upsert). Inside a `Loop` the body cannot see its attempt, so do a non-idempotent side effect
-  in a node after the loop, not in the body. A provider with no idempotency support (SES) needs a dedupe of your own.
+- **A crash after a side effect, before its checkpoint.** The node runs again. A node body can read
+  `IdempotencyKey.current` (an `Option`, `None` outside a run). It is the same on the re-run, because it is a function of the
+  run, the node's position and the loop attempt, and nothing else; it differs between positions, loop attempts and runs. Checked
+  across a SIGKILL of the process, in a second JVM. Pass its `value` to a provider that deduplicates on a key (Stripe, an upsert on
+  a unique column). It does not help a provider that ignores keys (SES: a dedupe of your own), a key the provider has already
+  forgotten after a long suspension, or a deliberate redo after `store.delete(runId)` under the same `RunId` (use a new one). The
+  format is `cairn1-` and 64 hex characters, and it is a stability promise: a change gets a new prefix.
 - **One currency per run.** A budget ceiling and a run's spend must be in the same currency. Only `Llm.node` refuses
   early: a mismatch with a model node is refused before the call (`LlmError.BudgetCurrencyMismatch`). Any other node
   that reports spend still pays for one node first: the mismatch is found at run time, after its spend is committed,
@@ -226,9 +228,9 @@ or a fresh UUID. The API makes this the path of least resistance.
 
 **The crash window we do not close.** A node whose side effect landed but whose
 checkpoint did not. No library can fix this — your email provider is not part of
-our transaction. cairn does not yet give your node an idempotency key, so no library-provided
-mitigation exists today: derive a key from the `RunId` you supply and your node's id, and pass it to Stripe or into your own
-upsert (see Known limits for the loop caveat). Anyone claiming exactly-once across a third-party API is selling something.
+our transaction. cairn gives the node the means to cope: `IdempotencyKey.current`, the same key
+on the re-run, to pass to Stripe or into your own upsert (see Known limits). Anyone claiming
+exactly-once across a third-party API is selling something.
 
 ## Testing
 

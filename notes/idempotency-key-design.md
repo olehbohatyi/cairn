@@ -1,6 +1,9 @@
 # Design note: an idempotency key for node bodies (no code)
 
-Status: proposal, needs sign-off. It is new public API. Nothing here is implemented.
+Status: built on 2026-10-24, approved with `Option` when absent, a versioned hash and the key set only on a
+cache miss. Kept as the design record; what was built, tested and measured is under "The idempotency key" in
+CLAUDE.md's Open decisions and in `measurements/idempotency-key-predictions.md`. The note's "ref set on replay
+too" mutation is an equivalent mutant (CLAUDE.md gives the reason).
 
 ## Why
 

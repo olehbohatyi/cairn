@@ -164,16 +164,15 @@ nothing else, so there is no ergonomic way to reach for `Instant.now`.
 ## Known open window
 
 A node whose side effect landed but whose checkpoint did not. The library cannot
-close this — the email provider is not in our transaction. **No library-provided mitigation
-exists yet.** `Effect.run` receives only its input, and nothing hands a node
-`(runId, nodeId, attempt)`; this section, the README and later notes said every `Effect` receives
-an idempotency key, which was untrue until a review found it on 2026-10-23. Workaround today: the
-caller derives a key from the `RunId` it supplies and the node's own id (ids must be unique in the
-graph), which is stable across a crash and resume; inside a `Loop` the body cannot see its attempt
-(it gets an opaque `Feedback` string after a rejection), so a non-idempotent side effect belongs in
-a node after the loop. Planned, not built: an ambient read-only accessor set by the interpreter
-(new public API, needs sign-off; design note `notes/idempotency-key-design.md`). Say it plainly in
-the README: the honest treatment is a credibility signal.
+close this — the email provider is not in our transaction. Mitigation, built on 2026-10-24:
+`IdempotencyKey.current` hands the running node a key derived from `(runId, store key, attempt)`,
+the same on a re-run after a crash, easy to pass to Stripe, SES or an upsert. Until then this
+section, the README and later notes said every `Effect` receives such a key, which was untrue; a
+review found it on 2026-10-23 and the docs were corrected before the key was built. It is a
+mitigation only for callers who pass it through, and for providers that deduplicate on a key;
+nothing in cairn forces either. Document this prominently: the honest treatment is a
+credibility signal. Design record: `notes/idempotency-key-design.md`; what was built and measured is under
+"The idempotency key" in Open decisions.
 
 ## What wraps the graph at run time
 
@@ -1290,9 +1289,8 @@ Recorded at the code that would change, not just here.
     stalls past its lease overlaps the next holder and both can run, and bill, the
     same uncommitted nodes. Writes are write-once per key, so state is not
     corrupted. The longest stall a holder survives before its heartbeat is missed
-    was measured (see "Stall measurement" below), and cairn provides no
-    idempotency key to dedupe it with (the known open window); a caller-derived
-    key is the only mitigation.
+    was measured (see "Stall measurement" below), and `IdempotencyKey.current` is
+    the key to dedupe it with (the known open window); it helps only a caller who passes it through.
 
   Built in step (b), in `CheckpointStore` (twenty methods now) and both stores:
   - Gate state, `cairn_gate`, primary key `(run, gate position, attempt)`, the
@@ -1519,8 +1517,8 @@ Recorded at the code that would change, not just here.
     fence until it yields. A process that is paused whole (a GC or VM freeze) may
     commit once after its lease expired, before its fence fiber runs. An
     interrupted in-flight node is re-run, and billed again, by the next holder;
-    the tokens are paid either way. cairn provides no idempotency key yet; a
-    key the caller derives is the only mitigation. The 30 s
+    the tokens are paid either way. `IdempotencyKey.current` is the mitigation,
+    for callers who pass it through. The 30 s
     default is an inference, not a measurement: the stall measurement used a 500
     ms lease with the same ratios (renewal at a third, margin at a sixth), and
     even there a healthy run was stopped in 1 of 14 trials across the two
@@ -1698,7 +1696,7 @@ Recorded at the code that would change, not just here.
     `lease - margin` after the last confirmed renewal was sent, and that is what the tests assert (the seam, next bullet). When the
     node stops depends on waking fibers on the default executor and is not promised. A run reported as `Unconfirmed` may have
     started a node after the lease expired (run 39343719621), so protection against that node's side effect
-    running twice has to come from the caller: cairn provides no idempotency key yet, derive one from the `RunId` and node id
+    running twice has to come from the caller, who passes `IdempotencyKey.current` to the provider
     (the known open window). The user-facing rule (README, `RunLease` comment): keep CPU slices below the margin divided by 64,
     or run CPU-bound work off the default executor; LLM nodes are IO-bound and do not normally hit this. Status of the 64:
     derived from ZIO 2.1.26's bytecode and checked on a laptop, not measured on hosted runners, and a ZIO upgrade can change it.
@@ -1780,6 +1778,40 @@ Recorded at the code that would change, not just here.
     primary-key hit when the run ends); in the fresh runs the input reads `disk-cache: false` and neither a disk-cache restore nor a
     save appears, while the runner and `setup-java` caches are restored as before (JDK 21 jobs of `39625572984` and `39629113385`
     against `39699596050`).
+  - The idempotency key: BUILT (2026-10-24). `IdempotencyKey` and `IdempotencyKey.current` are public (`current` is an `Option`,
+    `None` outside a run); the setter `IdempotencyKey.within`, the `FiberRef` and `derive` are `private[cairn]` and the constructor is
+    closed (`IdempotencyKeyVisibilitySpec`, outside package `cairn`, with `current` and the type as the compiling control). The key
+    is `cairn1-` plus the SHA-256 of an injective, length-prefixed encoding of `(runId, store key, attempt)`; the store key is the
+    qualified checkpoint key (a verdict key for an `accept` or `judge`), so nodes sharing a literal id at different positions get
+    different keys. It is set with `locally` around an `Effect` body on a cache miss and around an `accept` or `judge` computation
+    (`Interpreter.effect`, `checkedVerdict`); a replay runs no user code and sets nothing. The format is a stability promise,
+    documented on the type: a change needs a new version prefix, since a provider reads new keys as new requests. Tests:
+    `IdempotencyKeyDerivationSpec` (`core`, 5: four literals computed by an independent Python implementation of the encoding,
+    and injectivity over 300 triples), `IdempotencyKeySpec` (`storeMemory`, 10: crash and resume in process, per attempt, per
+    position with every node sharing a literal id, per run, two holders, none outside a run, none left after success, failure,
+    `FanOut` and interruption, `accept` and `judge` keys, replay), `IdempotencyKeyVisibilitySpec` (5) and
+    `ClaimsAcceptanceSpec` P35: a child JVM prints the key its body sees and is SIGKILLed, and the survivor in another JVM sees
+    the same key (10 of 10 local rounds, `KEYKILL rounds=10 equal=10`, 59 s; on the hosted runner one round only,
+    `KEYKILL rounds=1 equal=1`). Mutations, each run against the new specs: the attempt dropped from the derivation is caught by
+    "a different key per attempt of a Loop body" (and by the literals and injectivity tests); the plain node id in place of the
+    store key, by the position test; the `RunId` dropped, by the per-run test (and the literals and injectivity tests); `set` in
+    place of `locally`, by three leak tests; restore on success only, by two leak tests (the failure and interruption ones);
+    `current` returning a key outside a run, by four tests including "none outside a run". **An equivalent mutant, not a gap in
+    the tests:** the ref set on replay, scoped like the real code (`locally` around the decode in the cache-hit branch of
+    `Interpreter.effect`), survives, and every test passes (`testFast` green; `storeMemory` 4 + 157 of 161). The reason: both
+    cache-hit branches (`effect` and `checkedVerdict`) run only schema decoders and no user code; an `accept` or `judge` closure
+    runs only on a miss, under its own `within`; `Gate.when` is a pure function called after the inner node returns, outside any
+    `within`; so nothing can read `current` while it is set on a replay, unless user code reads the ref outside ZIO's effect
+    system (an `Unsafe.run` from `when`). The unscoped variant (set on replay, never restored) is caught by the replay test's
+    assertion that nothing is left set, an assertion written for that variant before it was run, so catching it is not an
+    independent finding. Deviations from the predictions: the crash test stands in a node that records its key and fails once for
+    a store that fails the commit once (the same state, no checkpoint and a re-run body; P35 covers the real crash), and the
+    position test first expected 6 keys for 5 effects, a counting error in the test. Hosted fresh run `40115213244`
+    (`fresh=true`, `all=true`, 2026-10-24): green on JDK 17, JDK 21 and the Docker job; storeMemory took 15.2 s (JDK 17), 12.7 s
+    (JDK 21) and 12.5 s (Docker job), against 11.8 to 15.5 s before; the `all` job about 3 m 35 s. Not covered, and stated: a
+    provider that ignores keys; a key the provider has forgotten after a long suspension; `store.delete(runId)` followed by a
+    restart under the same `RunId` reproduces the same keys by design; a `rebind` that moves a node moves its key; the Stripe
+    figures in the design note (255 characters, about a day) are from memory.
   - The lease floor, a stopgap. `RunLease.of` refuses a lease under
     `RunLease.MinLease` (3 s) unless `allowShortLease = true`. Basis
     (`measurements/results/noise-and-decomposition.txt`, 300 samples per line,
@@ -1814,8 +1846,8 @@ Recorded at the code that would change, not just here.
     guard's policy for any stored text of another version.
   - Verified. Counts, taken with `sbt "<module>/testOnly cairn.*"` (the plain `test` task
     printed one summary line here that was not the module's total and is not used).
-    On 2026-10-21 and 22 (hosted fresh runs and local), 0 failed in each: core 71, llm 66, storeMemory 146,
-    storeDbos 1, testkit 18, examples 21 (18 acceptance, 3 offline), storePostgres 229. Counts elsewhere in
+    On 2026-10-24 (fresh hosted run `40115213244`), 0 failed in each: core 76, llm 66, storeMemory 161
+    (4 + 157), storeDbos 1, testkit 18, examples 22 (19 acceptance, 3 offline), storePostgres 229. Counts elsewhere in
     this file were true when written and are not kept current: take them from `sbt "<module>/testOnly cairn.*"`. By
     commit, measured by running each: storeMemory 132 at `81f3410`, 133 at
     `6829562` (`OverlapSpec` 1, commit `57b297e`), 137 before `ecc4318`, 139 at

@@ -76,3 +76,32 @@ SIGKILL test passes 10 of 10 locally and on the fresh hosted `all` run, `lint` a
 and only then do the README and `CLAUDE.md` change from "planned" to "built".
 
 RESULTS
+
+Built 2026-10-24. Hosted fresh run `40115213244` (`fresh=true`, `all=true`): green on JDK 17, JDK 21 and the Docker job.
+
+| # | Verdict | Evidence |
+|---|---|---|
+| 1 | met, with a stand-in (deviation 1) | `IdempotencyKeySpec`, crash and resume in process |
+| 2 | met | three loop iterations, five effects at distinct positions sharing literal ids: all distinct |
+| 3 | met | per-run test |
+| 4 | met | two-holder test |
+| 5 | met locally 10 of 10 (`KEYKILL rounds=10 equal=10`, 59 s); hosted one round only (`rounds=1 equal=1`, deviation 4) | ClaimsAcceptanceSpec P35 |
+| 6 | met in all four cases | `IdempotencyKeySpec` |
+| 7 | met | accept and judge keys distinct from owner and each other |
+| 8 | met | four literals from an independent Python implementation (`hashlib`), equal to the Scala derivation; the spec passes on the laptop and in the hosted run on both JDKs |
+| 9 | six of six caught | (a) to (f), each by the test predicted; (e) is the substitute for the note's sixth |
+| 10 | met, and more is closed | setter, `FiberRef`, `derive` and constructor do not compile outside `cairn`; `current` and the type do |
+| 11 | met | core 76 (71 + 5), llm 66, storeMemory 161 (146 + 10 + 5), storeDbos 1, testkit 18, examples 22, storePostgres 229; storeMemory 11.8 to 13.6 s on the laptop, 12.5 to 15.2 s hosted |
+| 12 | met | run `40115213244`, P35 included |
+
+The replay mutant. Predicted unkillable. Scoped like the real code (`locally` around the decode) it survives and every test
+passes: an equivalent mutant, for the reason in CLAUDE.md (both cache-hit branches run only decoders, `accept` and `judge` run
+only on a miss under their own `within`, `Gate.when` runs outside any `within`). The substitute (e), restore on success only, is
+caught by two leak tests. A third variant, set on replay and never restored, is caught by the replay test's "leaves nothing
+set" assertion; that assertion was written for that variant before it was run, so it is not an independent finding.
+
+Deviations, stated. (1) The crash test records its key in a node that fails once, in place of a store that fails the commit once:
+the same state (no checkpoint, the body runs again); P35 covers the real crash. (2) The position test first expected 6 keys for a
+tree with 5 effects: my counting error in the test, not a defect. (3) The note's "ref set on replay" mutation was kept as
+written and reported as an equivalent mutant; (e) was kept as a seventh, as agreed. (4) "What counts as done" asked for the
+SIGKILL test 10 of 10 locally and on the hosted run; the hosted run did one round, not ten.
