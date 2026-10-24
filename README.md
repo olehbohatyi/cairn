@@ -179,7 +179,7 @@ executor saturated, waits behind the work. So:
 - **A crash after a side effect, before its checkpoint.** The node runs again. A node body can read
   `IdempotencyKey.current` (an `Option`, `None` outside a run). It is the same on the re-run, because it is a function of the
   run, the node's position and the loop attempt, and nothing else; it differs between positions, loop attempts and runs. Checked
-  across a SIGKILL of the process, in a second JVM. Pass its `value` to a provider that deduplicates on a key (Stripe, an upsert on
+  across a SIGKILL of the process, in a second JVM (10 of 10 local rounds; the hosted runner did one round). Pass its `value` to a provider that deduplicates on a key (Stripe, an upsert on
   a unique column). It does not help a provider that ignores keys (SES: a dedupe of your own), a key the provider has already
   forgotten after a long suspension, or a deliberate redo after `store.delete(runId)` under the same `RunId` (use a new one). The
   format is `cairn1-` and 64 hex characters, and it is a stability promise: a change gets a new prefix.
