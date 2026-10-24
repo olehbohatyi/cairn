@@ -158,6 +158,17 @@ object ClaimsAcceptanceSpec extends ZIOSpecDefault:
       leaseMillis: Long,
       ready: String
   ): ZIO[Scope, Throwable, Process] =
+    startChildSeeing(mode, runId, fixturePath, cfg, leaseMillis, ready).map(_._1)
+
+  /** [[startChild]], also returning the lines the child printed before `ready`. */
+  private def startChildSeeing(
+      mode: String,
+      runId: RunId,
+      fixturePath: String,
+      cfg: PostgresConfig,
+      leaseMillis: Long,
+      ready: String
+  ): ZIO[Scope, Throwable, (Process, List[String])] =
     for
       process <- ZIO.acquireRelease(ZIO.attemptBlocking {
         val javaBin = java.nio.file.Paths
@@ -191,11 +202,11 @@ object ClaimsAcceptanceSpec extends ZIOSpecDefault:
         t.setDaemon(true)
         t.start()
       }
-      _ <- ZIO
+      result <- ZIO
         .attemptBlocking {
           val deadline = java.lang.System.nanoTime() + 90_000_000_000L
           @scala.annotation.tailrec
-          def await(seen: List[String]): Either[String, Unit] =
+          def await(seen: List[String]): Either[String, List[String]] =
             val left = deadline - java.lang.System.nanoTime()
             if left <= 0 then
               Left(s"no $ready in 90 s; the child printed:\n${seen.reverse.mkString("\n")}")
@@ -206,15 +217,16 @@ object ClaimsAcceptanceSpec extends ZIOSpecDefault:
                   Left(
                     s"the child exited before $ready; its output:\n${seen.reverse.mkString("\n")}"
                   )
-                case Some(Some(line)) if line == ready => Right(())
+                case Some(Some(line)) if line == ready => Right(seen.reverse)
                 case Some(Some(other)) => await(other :: seen)
           await(Nil)
         }
         .flatMap {
-          case Right(()) => ZIO.unit
+          case Right(before) => ZIO.succeed(before)
           case Left(why) => ZIO.fail(new RuntimeException(why))
         }
-    yield process
+        .map(before => (process, before))
+    yield result
 
   private def lease(holder: String): RunLease = RunLease.of(holder = holder).toOption.get
 
@@ -1123,6 +1135,76 @@ object ClaimsAcceptanceSpec extends ZIOSpecDefault:
           // P29
           free
         )
+      )
+    },
+    test(
+      "P35 a killed process: the key the dead holder's body saw is the key the survivor's body sees"
+    ) {
+      // 1 by default; set -Dcairn.keykill.reps=10 to repeat the whole kill-and-resume ten times
+      val reps = java.lang.Integer.getInteger("cairn.keykill.reps", 1).intValue
+      def round(i: Int): ZIO[
+        PostgreSQLContainer,
+        Any,
+        (Option[String], List[Option[IdempotencyKey]], Boolean)
+      ] =
+        val runId = RunId(s"claims-key-killed-$i")
+        ZIO.scoped(
+          for
+            c <- ZIO.service[PostgreSQLContainer]
+            path <- fixture
+            cfg = config(c)
+            started <- startChildSeeing("key", runId, path, cfg, 3000L, "READY")
+            (process, before) = started
+            childKey = before.collectFirst {
+              case l if l.startsWith("KEY ") => l.stripPrefix("KEY ")
+            }
+            _ <- ZIO.attemptBlocking {
+              process.destroyForcibly()
+              process.waitFor()
+            }
+            keys <- Ref.make(List.empty[Option[IdempotencyKey]])
+            counts <- newCounts
+            finished <- ZIO.scoped {
+              for
+                store <- openStore(c)
+                llm <- llmEnv(counts)
+                env = llm ++ ZEnvironment(store)
+                survivor = Hooks.none.copy(beforeSettle =
+                  IdempotencyKey.current.flatMap(k => keys.update(_ :+ k))
+                )
+                attempt = RunLease
+                  .within(lease("survivor"))(
+                    Interpreter.runOrSuspend(build(survivor), small, runId)
+                  )
+                  .provideEnvironment(env)
+                  .either
+                done <- attempt
+                  .repeat(
+                    Schedule.spaced(100.millis) && Schedule
+                      .recurWhile[Either[GraphError[LlmError], Either[Suspended, ClaimDecision]]](
+                        _.left.exists(_.isInstanceOf[GraphError.RunBusy[?]])
+                      )
+                  )
+                  .map(_._2)
+                  .timeoutFail(new RuntimeException("the lease never expired"))(60.seconds)
+              yield done.exists(_.isRight)
+            }
+            seen <- keys.get
+          yield (childKey, seen, finished)
+        )
+      for
+        rounds <- ZIO.foreach(1 to reps)(round)
+        _ <- Console.printLine(
+          s"KEYKILL rounds=$reps equal=${rounds
+              .count { case (child, seen, _) => seen.flatten.map(_.value) == child.toList }}"
+        )
+      yield assertTrue(
+        rounds.forall { case (child, seen, finished) =>
+          finished &&
+          child.exists(_.startsWith(IdempotencyKey.Version + "-")) &&
+          seen.size == 1 &&
+          seen.flatten.map(_.value) == child.toList
+        }
       )
     },
     test(
