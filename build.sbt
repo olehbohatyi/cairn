@@ -3,7 +3,7 @@ import Dependencies._
 ThisBuild / scalaVersion := scala3Version
 ThisBuild / organization := "io.github.olehbohatyi"
 ThisBuild / homepage := Some(url("https://github.com/olehbohatyi/cairn"))
-ThisBuild / licenses := Seq("Apache-2.0" -> url("https://www.apache.org/licenses/LICENSE-2.0"))
+ThisBuild / licenses := Seq("MIT" -> url("https://opensource.org/licenses/MIT"))
 ThisBuild / scmInfo := Some(
   ScmInfo(
     url("https://github.com/olehbohatyi/cairn"),

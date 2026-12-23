@@ -1,5 +1,10 @@
 # cairn
 
+[![ci](https://github.com/olehbohatyi/cairn/actions/workflows/ci.yml/badge.svg)](https://github.com/olehbohatyi/cairn/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![Scala](https://img.shields.io/badge/Scala-3.9.0-red.svg)
+![ZIO](https://img.shields.io/badge/ZIO-2.1.26-blueviolet.svg)
+
 Durable, typed orchestration for LLM workflows on ZIO.
 
 > Your agent crashed at step four. It resumes at step four.
@@ -320,4 +325,4 @@ fail-closed verdict. Today `ci.yml` builds, lints and runs the tests only.
 
 ## License
 
-Apache 2.0
+[MIT](LICENSE)

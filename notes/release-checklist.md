@@ -19,9 +19,8 @@ Facts are from the repository as of this note; items marked "to verify" were not
 4. **The example's pin.** `examples/src/main/scala/cairn/examples/ClaimsExample.scala` pins `0.1.0-SNAPSHOT`, and
    `ClaimsExampleSpec` asserts exactly that. At release both change to `0.1.0`: the header and the spec's
    expected value. After the first publish the example should run from a clean checkout with no `publishLocal`.
-5. **License.** Done: `LICENSE` is the standard Apache-2.0 text (11358 bytes, downloaded from
-   https://www.apache.org/licenses/LICENSE-2.0.txt), matching the README and `build.sbt`. Source headers are not
-   required by the license and are not proposed.
+5. **License.** Done: MIT (changed from Apache-2.0 on 2026-12-23), the same in `LICENSE`, the README and
+   `build.sbt`. Source headers are not required by the license and are not proposed.
 6. **Publishing credentials** (`sbt-ci-release`). Checked against the plugin's own README today: Sonatype's legacy
    OSSRH endpoint was sunset on 2025-06-30; publishing goes through the Central Portal, which needs sbt 1.11.x or
    later and sbt-ci-release 1.11.0 or later (the build has 1.11.2). CI secrets: `PGP_SECRET`, `PGP_PASSPHRASE`,
